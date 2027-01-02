@@ -8,6 +8,10 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use agent_memory_core::adapters::{self, project_key, SOURCE_ORDER};
+use agent_memory_core::agent_import::{
+    import_agent_memories, scan_directory_agent_memories, scan_local_agent_memories,
+    AgentImportOptions, ImportSecretPolicy,
+};
 use agent_memory_core::github::{self, RestoreOptions, SyncOptions, ToolSecretPolicy};
 use agent_memory_core::graph::{GraphBuildOptions, GraphData, GraphEdge, GraphNode};
 use agent_memory_core::index::{load_config, Index};
@@ -15,30 +19,38 @@ use agent_memory_core::install::{Wiring, AGENTS};
 use agent_memory_core::notes;
 use agent_memory_core::paths::{AppError, Paths};
 use agent_memory_core::recall;
+use agent_memory_core::storage::{
+    add_custom_source, change_data_dir, custom_source_capabilities, get_storage_info,
+    list_custom_sources, remove_custom_source, set_custom_source_enabled, CustomSourceFormat,
+    StorageMigrationMode,
+};
 use agent_memory_core::transfer::{self, ConflictPolicy, ExportOptions, ImportOptions};
 
 fn print_help() {
     println!(
-        "usage: agent-memory [-h] [--version] {{search,show,list,save,forget,export,import,github,graph,stats,reindex,mcp,hook,recall,install,uninstall,doctor}} ...\n\n\
+        "usage: agent-memory [-h] [--version] {{search,show,list,save,forget,export,import,import-agents,storage,source,github,graph,stats,reindex,mcp,hook,recall,install,uninstall,doctor}} ...\n\n\
          このPCのエージェント間で記憶を共有する道具\n\n\
          commands:\n\
-           search      記憶を検索する\n\
-           show        記憶の全文を表示する\n\
-           list        最近の記憶を一覧表示する\n\
-           save        共有ノートを保存する\n\
-           forget      共有ノートを取り消す\n\
-           export      共有記憶を JSON ファイルへエクスポートする\n\
-           import      エクスポートした記憶データをインポートする\n\
-           github      GitHub 自動バックアップの設定・同期・復元・監視\n\
-           graph       記憶の関連グラフを表示・出力する\n\
-           stats       索引の統計を表示する\n\
-           reindex     索引を更新する\n\
-           mcp         MCP サーバーを起動する\n\
-           hook        フックを実行する\n\
-           recall      発言から関連する記憶を選ぶ\n\
-           install     各エージェントの設定へ接続する\n\
-           uninstall   各エージェントの設定から接続を外す\n\
-           doctor      接続と索引の状態を点検する"
+           search         記憶を検索する\n\
+           show           記憶の全文を表示する\n\
+           list           最近の記憶を一覧表示する\n\
+           save           共有ノートを保存する\n\
+           forget         共有ノートを取り消す\n\
+           export         共有記憶を JSON ファイルへエクスポートする\n\
+           import         エクスポートした記憶データをインポートする\n\
+           import-agents  既存 AI エージェント記憶・外部フォルダを共有ノートへ取り込む\n\
+           storage        共有記憶の保存先ディレクトリを確認・変更する\n\
+           source         外部・カスタム AI 記憶ディレクトリを登録・管理する\n\
+           github         GitHub 自動バックアップの設定・同期・復元・監視\n\
+           graph          記憶の関連グラフを表示・出力する\n\
+           stats          索引の統計を表示する\n\
+           reindex        索引を更新する\n\
+           mcp            MCP サーバーを起動する\n\
+           hook           フックを実行する\n\
+           recall         発言から関連する記憶を選ぶ\n\
+           install        各エージェントの設定へ接続する\n\
+           uninstall      各エージェントの設定から接続を外す\n\
+           doctor         接続と索引の状態を点検する"
     );
 }
 
@@ -61,6 +73,12 @@ fn store_exists(source: &str, paths: &Paths) -> bool {
             home.join(".gemini/antigravity").exists()
                 || home.join(".gemini/antigravity-cli").exists()
         }
+        "external" => list_custom_sources(paths)
+            .map(|list| {
+                list.iter()
+                    .any(|s| s.enabled && custom_source_capabilities(s).contains_key("external"))
+            })
+            .unwrap_or(false),
         _ => false,
     }
 }
@@ -502,6 +520,444 @@ fn cmd_import(args: &[String], paths: &Paths) -> Result<i32, AppError> {
         }
     }
     Ok(0)
+}
+
+fn cmd_import_agents(args: &[String], paths: &Paths) -> Result<i32, AppError> {
+    let mut from_dir: Option<String> = None;
+    let mut format = CustomSourceFormat::Auto;
+    let mut sources = Vec::new();
+    let mut kinds = Vec::new();
+    let mut conflict = ConflictPolicy::Skip;
+    let mut secret_policy = ImportSecretPolicy::Redact;
+    let mut dry_run = false;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--from-dir" => {
+                from_dir = Some(require_val(args, &mut i, "--from-dir").map_err(AppError::Note)?);
+            }
+            "--format" => {
+                let v = require_val(args, &mut i, "--format").map_err(AppError::Note)?;
+                format = CustomSourceFormat::parse_str(&v)?;
+            }
+            "--source" => {
+                let s = require_val(args, &mut i, "--source").map_err(AppError::Note)?;
+                if !SOURCE_ORDER.contains(&s.as_str()) {
+                    return Err(AppError::Note(format!(
+                        "未知のソースです: '{s}' ({})",
+                        SOURCE_ORDER.join(" / ")
+                    )));
+                }
+                sources.push(s);
+            }
+            "--kind" => {
+                let k = require_val(args, &mut i, "--kind").map_err(AppError::Note)?;
+                if !matches!(k.as_str(), "memory" | "summary" | "session" | "note") {
+                    return Err(AppError::Note(format!(
+                        "未知の種別です: '{k}' (memory / summary / session / note)"
+                    )));
+                }
+                kinds.push(k);
+            }
+            "--on-conflict" => {
+                let v = require_val(args, &mut i, "--on-conflict").map_err(AppError::Note)?;
+                conflict = ConflictPolicy::parse_str(&v)?;
+            }
+            "--secret-policy" => {
+                let v = require_val(args, &mut i, "--secret-policy").map_err(AppError::Note)?;
+                secret_policy = ImportSecretPolicy::parse_str(&v)?;
+            }
+            "--dry-run" => dry_run = true,
+            "--json" => as_json = true,
+            "-h" | "--help" => {
+                println!(
+                    "usage: agent-memory import-agents [--from-dir PATH] [--format auto|claude|codex|opencode|antigravity|markdown|home] [--source SRC]... [--kind memory|summary|session]... [--on-conflict skip|overwrite|rename] [--secret-policy redact|skip] [--dry-run] [--json]"
+                );
+                return Ok(0);
+            }
+            other => return Err(AppError::Note(format!("未知の引数です: {other}"))),
+        }
+        i += 1;
+    }
+
+    let scan = if let Some(ref dir) = from_dir {
+        scan_directory_agent_memories(paths, Path::new(dir), format)?
+    } else {
+        scan_local_agent_memories(paths)?
+    };
+
+    let eff_kinds = if kinds.is_empty() {
+        if scan.is_shared_archive {
+            vec!["note".to_string()]
+        } else {
+            vec!["memory".to_string(), "summary".to_string()]
+        }
+    } else {
+        kinds
+    };
+
+    let opts = AgentImportOptions {
+        sources,
+        kinds: eff_kinds,
+        selected_doc_ids: None,
+        conflict,
+        secret_policy,
+        dry_run,
+        reindex: true,
+    };
+    let report = import_agent_memories(paths, &scan, &opts)?;
+    if !dry_run && (report.added + report.overwritten + report.renamed > 0) {
+        github::trigger_auto_backup(paths, "agent-import", "既存AI記憶の一括取り込み");
+    }
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "origin": scan.origin_label,
+                "scanned_total": scan.candidates.len(),
+                "report": report,
+            }))
+            .unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        let heading = if report.dry_run {
+            "AI 記憶取り込み予定 (dry-run・書き込みなし):"
+        } else {
+            "AI 記憶取り込み完了:"
+        };
+        println!("{heading}");
+        println!("  スキャン元: {} (候補 {} 件)", scan.origin_label, scan.candidates.len());
+        println!(
+            "  結果: 追加 {} / 上書き {} / 別名 {} / 同一 {} / 競合スキップ {} / 秘密スキップ {} / 伏せ字 {}",
+            report.added,
+            report.overwritten,
+            report.renamed,
+            report.unchanged,
+            report.skipped_conflict,
+            report.skipped_secret,
+            report.redacted,
+        );
+        for (orig, alt) in &report.renamed_notes {
+            println!("  別名保存: {orig} -> {alt}");
+        }
+        if let Some(total) = report.indexed_total {
+            println!("  索引合計: {total} 件");
+        }
+    }
+    Ok(0)
+}
+
+fn print_storage_help() {
+    println!(
+        "usage: agent-memory storage <subcommand> [options]\n\n\
+         共有記憶の保存先ディレクトリを確認・変更します（索引 index.sqlite はローカルキャッシュに保持）\n\n\
+         subcommands:\n\
+           show       現在の保存先と件数を表示\n\
+           set-dir    保存先ディレクトリを変更・移行\n\
+           reset-dir  既定ディレクトリ (~/.local/share/agent-memory) へ戻す"
+    );
+}
+
+fn cmd_storage(args: &[String], paths: &Paths) -> Result<i32, AppError> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        print_storage_help();
+        return Ok(0);
+    };
+    let rest = &args[1..];
+    match sub {
+        "-h" | "--help" => {
+            print_storage_help();
+            Ok(0)
+        }
+        "show" => {
+            let mut as_json = false;
+            for a in rest {
+                match a.as_str() {
+                    "--json" => as_json = true,
+                    "-h" | "--help" => {
+                        println!("usage: agent-memory storage show [--json]");
+                        return Ok(0);
+                    }
+                    other => return Err(AppError::Config(format!("未知の引数です: {other}"))),
+                }
+            }
+            let info = get_storage_info(paths);
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&info).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!("現在の保存先: {}", info.current_data_dir);
+                println!("既定の保存先: {}", info.default_data_dir);
+                println!("索引キャッシュ: {}", info.cache_dir);
+                println!("設定ファイル: {}", info.storage_config_path);
+                if info.overridden_by_env {
+                    println!("注意: 環境変数 AGENT_MEMORY_HOME により上書きされています");
+                }
+                println!(
+                    "保存データ: 共有ノート {} / 変更履歴 {} / ゴミ箱 {} / バックアップ {}",
+                    info.counts.notes, info.counts.history, info.counts.trash, info.counts.backups
+                );
+                println!(
+                    "登録済み外部ソース: {} 件 (有効 {} 件)",
+                    info.custom_sources_count, info.enabled_custom_sources_count
+                );
+            }
+            Ok(0)
+        }
+        "set-dir" | "reset-dir" => {
+            let is_reset = sub == "reset-dir";
+            let mut target: Option<String> = None;
+            let mut mode = StorageMigrationMode::Move;
+            let mut overwrite = false;
+            let mut as_json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--mode" => {
+                        let v = require_val(rest, &mut i, "--mode").map_err(AppError::Config)?;
+                        mode = StorageMigrationMode::parse_str(&v)?;
+                    }
+                    "--overwrite" => overwrite = true,
+                    "--json" => as_json = true,
+                    "-h" | "--help" => {
+                        if is_reset {
+                            println!("usage: agent-memory storage reset-dir [--mode move|copy|switch] [--overwrite] [--json]");
+                        } else {
+                            println!("usage: agent-memory storage set-dir PATH [--mode move|copy|switch] [--overwrite] [--json]");
+                        }
+                        return Ok(0);
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(AppError::Config(format!("未知の引数です: {other}")));
+                    }
+                    other => {
+                        if is_reset || target.is_some() {
+                            return Err(AppError::Config(format!("不要な引数です: {other}")));
+                        }
+                        target = Some(other.to_string());
+                    }
+                }
+                i += 1;
+            }
+            if !is_reset && target.is_none() {
+                return Err(AppError::Config("移行先ディレクトリを指定してください".into()));
+            }
+            let target_path = target.as_deref().map(Path::new);
+            let (_new_paths, rep) = change_data_dir(paths, target_path, mode, overwrite)?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!(
+                    "保存先を変更しました: {} -> {} (モード: {}, 移行: {} 件, スキップ: {} 件, 元削除: {} 件)",
+                    rep.old_data_dir,
+                    rep.new_data_dir,
+                    rep.mode.as_str(),
+                    rep.migrated_files,
+                    rep.skipped_existing,
+                    rep.removed_source_files,
+                );
+                if rep.overridden_by_env {
+                    println!("注意: 現在のプロセスでは AGENT_MEMORY_HOME が優先されています");
+                }
+            }
+            Ok(0)
+        }
+        other => Err(AppError::Config(format!("未知のサブコマンドです: {other}"))),
+    }
+}
+
+fn print_source_help() {
+    println!(
+        "usage: agent-memory source <subcommand> [options]\n\n\
+         外部・カスタム AI 記憶ディレクトリを登録し、複製せずに検索・参照対象へ追加します\n\n\
+         subcommands:\n\
+           list     登録済み外部記憶ディレクトリを一覧表示\n\
+           add      ディレクトリを登録して索引を更新\n\
+           remove   登録を解除して索引を更新\n\
+           enable   登録済みディレクトリを有効化\n\
+           disable  登録済みディレクトリを無効化"
+    );
+}
+
+fn cmd_source(args: &[String], paths: &Paths) -> Result<i32, AppError> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        print_source_help();
+        return Ok(0);
+    };
+    let rest = &args[1..];
+    match sub {
+        "-h" | "--help" => {
+            print_source_help();
+            Ok(0)
+        }
+        "list" => {
+            let mut as_json = false;
+            for a in rest {
+                match a.as_str() {
+                    "--json" => as_json = true,
+                    "-h" | "--help" => {
+                        println!("usage: agent-memory source list [--json]");
+                        return Ok(0);
+                    }
+                    other => return Err(AppError::Config(format!("未知の引数です: {other}"))),
+                }
+            }
+            let list = list_custom_sources(paths)?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into())
+                );
+            } else if list.is_empty() {
+                println!("登録済みの外部記憶ディレクトリはありません。");
+            } else {
+                for cs in list {
+                    let st = if cs.enabled { "有効" } else { "無効" };
+                    let ex = if Path::new(&cs.path).is_dir() {
+                        ""
+                    } else {
+                        " [ディレクトリ不在]"
+                    };
+                    println!(
+                        "- [{}] {} ({}, {}): {}{}",
+                        cs.id,
+                        cs.label,
+                        cs.format.as_str(),
+                        st,
+                        cs.path,
+                        ex
+                    );
+                }
+            }
+            Ok(0)
+        }
+        "add" => {
+            let mut path_arg: Option<String> = None;
+            let mut label = String::new();
+            let mut format = CustomSourceFormat::Auto;
+            let mut project = String::new();
+            let mut as_json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--label" => label = require_val(rest, &mut i, "--label").map_err(AppError::Config)?,
+                    "--format" => {
+                        let v = require_val(rest, &mut i, "--format").map_err(AppError::Config)?;
+                        format = CustomSourceFormat::parse_str(&v)?;
+                    }
+                    "--project" => {
+                        project = require_val(rest, &mut i, "--project").map_err(AppError::Config)?;
+                    }
+                    "--json" => as_json = true,
+                    "-h" | "--help" => {
+                        println!("usage: agent-memory source add PATH [--label NAME] [--format auto|claude|codex|opencode|antigravity|markdown|home] [--project PATH] [--json]");
+                        return Ok(0);
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(AppError::Config(format!("未知の引数です: {other}")));
+                    }
+                    other => {
+                        if path_arg.is_some() {
+                            return Err(AppError::Config("ディレクトリは 1 つだけ指定してください".into()));
+                        }
+                        path_arg = Some(other.to_string());
+                    }
+                }
+                i += 1;
+            }
+            let Some(raw_p) = path_arg else {
+                return Err(AppError::Config("追加するディレクトリパスを指定してください".into()));
+            };
+            let added = add_custom_source(paths, Path::new(&raw_p), &label, format, &project)?;
+            let idx = Index::open(paths)?;
+            idx.refresh(false, true)?;
+            let total = idx.stats().total;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "added": added,
+                        "indexed_total": total,
+                    }))
+                    .unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!(
+                    "登録しました: [{}] {} ({}) -> {} (索引 {total} 件)",
+                    added.id,
+                    added.label,
+                    added.format.as_str(),
+                    added.path
+                );
+            }
+            Ok(0)
+        }
+        "remove" | "enable" | "disable" => {
+            let mut target: Option<String> = None;
+            let mut as_json = false;
+            for a in rest {
+                match a.as_str() {
+                    "--json" => as_json = true,
+                    "-h" | "--help" => {
+                        println!("usage: agent-memory source {sub} ID_OR_PATH [--json]");
+                        return Ok(0);
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(AppError::Config(format!("未知の引数です: {other}")));
+                    }
+                    other => {
+                        if target.is_some() {
+                            return Err(AppError::Config("対象は 1 つだけ指定してください".into()));
+                        }
+                        target = Some(other.to_string());
+                    }
+                }
+            }
+            let Some(id_or_path) = target else {
+                return Err(AppError::Config("登録 ID またはパスを指定してください".into()));
+            };
+            let item = match sub {
+                "remove" => remove_custom_source(paths, &id_or_path)?,
+                "enable" => set_custom_source_enabled(paths, &id_or_path, true)?,
+                _ => set_custom_source_enabled(paths, &id_or_path, false)?,
+            };
+            let idx = Index::open(paths)?;
+            idx.refresh(false, true)?;
+            let total = idx.stats().total;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "action": sub,
+                        "source": item,
+                        "indexed_total": total,
+                    }))
+                    .unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!(
+                    "{}しました: [{}] {} (索引 {total} 件)",
+                    match sub {
+                        "remove" => "解除",
+                        "enable" => "有効化",
+                        _ => "無効化",
+                    },
+                    item.id,
+                    item.label
+                );
+            }
+            Ok(0)
+        }
+        other => Err(AppError::Config(format!("未知のサブコマンドです: {other}"))),
+    }
 }
 
 fn print_github_help() {
@@ -1366,6 +1822,41 @@ fn cmd_doctor(paths: &Paths) -> i32 {
         }
     };
 
+    let sinfo = get_storage_info(paths);
+    let dir_state = if sinfo.overridden_by_env {
+        "環境変数 AGENT_MEMORY_HOME で上書き"
+    } else if sinfo.is_custom {
+        "カスタム"
+    } else {
+        "既定"
+    };
+    println!("共有記憶ディレクトリ: {} ({dir_state})", sinfo.current_data_dir);
+    if let Some(err) = sinfo.config_error {
+        println!("保存先設定: × {err}");
+        ok = false;
+    } else if let Ok(customs) = list_custom_sources(paths) {
+        if !customs.is_empty() {
+            println!("外部記憶ディレクトリ: {} 件", customs.len());
+            for cs in customs {
+                let exists = Path::new(&cs.path).is_dir();
+                let st = if !cs.enabled {
+                    "停止"
+                } else if exists {
+                    "○"
+                } else {
+                    "× 不在"
+                };
+                println!(
+                    "  [{}] {} ({}) : {} [{st}]",
+                    cs.id,
+                    cs.label,
+                    cs.format.as_str(),
+                    cs.path
+                );
+            }
+        }
+    }
+
     let idx = match Index::open(paths) {
         Ok(i) => i,
         Err(e) => {
@@ -1494,6 +1985,9 @@ fn run(args: &[String]) -> i32 {
                 "forget" => cmd_forget(rest, &paths),
                 "export" => cmd_export(rest, &paths),
                 "import" => cmd_import(rest, &paths),
+                "import-agents" => cmd_import_agents(rest, &paths),
+                "storage" => cmd_storage(rest, &paths),
+                "source" => cmd_source(rest, &paths),
                 "github" => cmd_github(rest, &paths),
                 "graph" => cmd_graph(rest, &paths),
                 "stats" => cmd_stats(rest, &paths),
@@ -1818,5 +2312,97 @@ mod tests {
         );
         assert!(dst.notes().join("auto-cli-note.md").is_file());
         assert!(dst.home.join(".claude/projects/-etc-nixos/memory/tip.md").is_file());
+    }
+
+    #[test]
+    fn cli_storage_source_and_import_agents_flow() {
+        let (tmp, paths) = make_paths();
+        notes::save_note(
+            &paths,
+            "cli-move",
+            "保存先テスト",
+            "移行テスト本文",
+            "project",
+            "/etc/nixos",
+            "user",
+            &[],
+        )
+        .unwrap();
+
+        let moved_dir = tmp.path().join("moved-data");
+        assert_eq!(
+            cmd_storage(
+                &[
+                    "set-dir".into(),
+                    moved_dir.to_string_lossy().into_owned(),
+                    "--mode".into(),
+                    "move".into(),
+                ],
+                &paths
+            )
+            .unwrap(),
+            0
+        );
+        assert!(moved_dir.join("notes/cli-move.md").is_file());
+        let paths_moved = Paths {
+            home: paths.home.clone(),
+            data: moved_dir,
+            cache: paths.cache.clone(),
+        };
+        assert_eq!(
+            cmd_storage(&["reset-dir".into(), "--mode".into(), "move".into()], &paths_moved)
+                .unwrap(),
+            0
+        );
+        assert!(paths
+            .default_data_dir()
+            .join("notes/cli-move.md")
+            .is_file());
+
+        // 外部ディレクトリ登録＆検索
+        let ext_dir = tmp.path().join("ext-md");
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::write(ext_dir.join("guide.md"), "# 外部ガイド\n\nカスタムディレクトリ内容\n")
+            .unwrap();
+        assert_eq!(
+            cmd_source(
+                &[
+                    "add".into(),
+                    ext_dir.to_string_lossy().into_owned(),
+                    "--label".into(),
+                    "外部ガイド".into(),
+                ],
+                &paths
+            )
+            .unwrap(),
+            0
+        );
+        let idx = Index::open(&paths).unwrap();
+        idx.refresh(false, true).unwrap();
+        assert!(!idx
+            .search("カスタムディレクトリ", 5, Some(&["external"]), &[], &[])
+            .is_empty());
+
+        // Claude 記憶を共有ノートへ取り込み
+        let claude_mem = paths.home.join(".claude/projects/-etc-nixos/memory");
+        fs::create_dir_all(&claude_mem).unwrap();
+        fs::write(
+            claude_mem.join("cli-claude-tip.md"),
+            "---\nname: cli-claude-tip\ndescription: CLI取り込み試験\n---\n\nClaude 記憶本文\n",
+        )
+        .unwrap();
+        let default_paths = Paths {
+            home: paths.home.clone(),
+            data: paths.default_data_dir(),
+            cache: paths.cache.clone(),
+        };
+        assert_eq!(
+            cmd_import_agents(&["--source".into(), "claude".into()], &default_paths).unwrap(),
+            0
+        );
+        assert!(default_paths
+            .notes()
+            .join("claude-cli-claude-tip.md")
+            .is_file());
     }
 }

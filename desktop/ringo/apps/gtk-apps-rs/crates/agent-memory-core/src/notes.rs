@@ -2,7 +2,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -11,7 +11,7 @@ use regex::Regex;
 use unicode_general_category::{get_general_category, GeneralCategory};
 
 use crate::frontmatter::{dump, parse, FmValue, OrderMap};
-use crate::paths::{ensure_private_dir, AppError, Paths};
+use crate::paths::{ensure_private_dir, set_mode_if_supported, AppError, Paths};
 use crate::scrub::find_secrets;
 
 pub const MAX_BODY: usize = 20000;
@@ -146,7 +146,7 @@ pub fn atomic_write_text(target: &Path, text: &str, mode: u32) -> Result<(), std
         let mut f = OpenOptions::new().write(true).truncate(true).open(&tmp)?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        set_mode_if_supported(&tmp, mode)?;
         fs::rename(&tmp, target)?;
         Ok(())
     })();
@@ -262,7 +262,7 @@ pub fn save_note(
         }
         let archived = stamped_file(&paths.history(), &stem)?;
         fs::copy(&target, &archived)?;
-        fs::set_permissions(&archived, fs::Permissions::from_mode(0o600))?;
+        set_mode_if_supported(&archived, 0o600)?;
     }
 
     let mut md = OrderMap::new();

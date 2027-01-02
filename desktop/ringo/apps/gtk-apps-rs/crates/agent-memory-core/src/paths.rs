@@ -39,7 +39,7 @@ pub struct Paths {
 }
 
 impl Paths {
-    /// 環境変数からパスを決定する (XDG_* は見ない)。
+    /// 環境変数および `~/.config/agent-memory/storage.json` からパスを決定する (XDG_* は見ない)。
     pub fn resolve() -> Self {
         let env_home = std::env::var("HOME")
             .ok()
@@ -50,10 +50,16 @@ impl Paths {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(&env_home));
+        let storage_cfg_path = std::env::var("AGENT_MEMORY_STORAGE_CONFIG")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(&env_home).join(".config/agent-memory/storage.json"));
         let data = std::env::var("AGENT_MEMORY_HOME")
             .ok()
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
+            .or_else(|| Self::read_configured_data_dir(&storage_cfg_path, Path::new(&env_home)))
             .unwrap_or_else(|| PathBuf::from(&env_home).join(".local/share/agent-memory"));
         let cache = std::env::var("AGENT_MEMORY_CACHE")
             .ok()
@@ -61,6 +67,60 @@ impl Paths {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(&env_home).join(".cache/agent-memory"));
         Self { home, data, cache }
+    }
+
+    /// `storage.json` に書かれたカスタム `data_dir` を安全に読み取る (不正値は無視)。
+    pub fn read_configured_data_dir(storage_cfg_path: &Path, home: &Path) -> Option<PathBuf> {
+        let text = fs::read_to_string(storage_cfg_path).ok()?;
+        let val: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let raw = val.get("data_dir")?.as_str()?.trim();
+        if raw.is_empty() || raw.contains('\0') || raw.chars().any(char::is_control) {
+            return None;
+        }
+        let expanded = if raw == "~" {
+            home.to_path_buf()
+        } else if let Some(rest) = raw.strip_prefix("~/") {
+            home.join(rest)
+        } else {
+            PathBuf::from(raw)
+        };
+        if expanded.is_absolute() {
+            Some(expanded)
+        } else {
+            None
+        }
+    }
+
+    pub fn default_data_dir(&self) -> PathBuf {
+        self.home.join(".local/share/agent-memory")
+    }
+
+    pub fn storage_config(&self) -> PathBuf {
+        std::env::var("AGENT_MEMORY_STORAGE_CONFIG")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.home.join(".config/agent-memory/storage.json"))
+    }
+
+    pub fn github_watcher_marker(&self) -> PathBuf {
+        self.home.join(".config/agent-memory/github-watcher.enabled")
+    }
+
+    pub fn is_data_dir_overridden_by_env() -> bool {
+        std::env::var("AGENT_MEMORY_HOME")
+            .ok()
+            .is_some_and(|s| !s.is_empty())
+    }
+
+    pub fn is_custom_data_dir(&self) -> bool {
+        let cur = self
+            .data
+            .canonicalize()
+            .unwrap_or_else(|_| self.data.clone());
+        let def_raw = self.default_data_dir();
+        let def = def_raw.canonicalize().unwrap_or(def_raw);
+        cur != def
     }
 
     pub fn notes(&self) -> PathBuf {
@@ -131,9 +191,23 @@ fn fallback_home_dir() -> String {
     "/tmp".to_string()
 }
 
+/// POSIX 権限設定を試み、FUSE / FAT / rclone 等の未対応ファイルシステムでは無視する。
+pub fn set_mode_if_supported(path: &Path, mode: u32) -> Result<(), std::io::Error> {
+    match fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
+        Ok(()) => Ok(()),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::Unsupported
+                || matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// フォルダーが無ければ作成し、権限 0o700 を設定する。
 pub fn ensure_private_dir(path: &Path) -> Result<(), AppError> {
     fs::create_dir_all(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    set_mode_if_supported(path, 0o700)?;
     Ok(())
 }

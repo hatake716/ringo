@@ -721,6 +721,7 @@ pub fn apply_with_accent(root_env: &str, mode: &str, native_override: Option<&st
     edit_kdenlive_accent(&manifest, &native, mode, &roots, global_kde_ok, &mut result);
     crate::console_theme::sync_fixed_accent(&manifest, &native, &mut result);
     crate::vscodium_theme::sync_fixed_accent(&manifest, &native, mode, &mut result);
+    crate::opencode_theme::sync_fixed_accent(&manifest, &native, mode, &mut result);
     publish_state(&manifest, &native, &mut result);
     result
 }

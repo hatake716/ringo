@@ -21,7 +21,7 @@ use crate::notes::{
     atomic_write_text, file_stamp_now, normalize_name, one_line, reserve_file, stamp_now,
     stamped_file,
 };
-use crate::paths::{ensure_private_dir, AppError, Paths};
+use crate::paths::{ensure_private_dir, set_mode_if_supported, AppError, Paths};
 use crate::scrub::{find_secrets, redact};
 use crate::transfer::{CategoryImportCounts, ConfigImportStatus, ConflictPolicy};
 
@@ -483,13 +483,20 @@ pub fn save_github_config(paths: &Paths, cfg: &GitHubBackupConfig) -> Result<Git
         .map_err(|e| AppError::Config(format!("設定 JSON の生成に失敗しました: {e}")))?;
     text.push('\n');
     atomic_write_text(&paths.github_config(), &text, 0o600)?;
+    crate::storage::sync_github_watcher_marker(paths);
     Ok(validated)
 }
 
 pub fn remove_github_config(paths: &Paths) -> Result<(), AppError> {
     match fs::remove_file(paths.github_config()) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => {
+            crate::storage::sync_github_watcher_marker(paths);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            crate::storage::sync_github_watcher_marker(paths);
+            Ok(())
+        }
         Err(e) => Err(AppError::Config(format!(
             "GitHub バックアップ設定を削除できません ({}): {e}",
             paths.github_config().display()
@@ -1519,7 +1526,7 @@ fn write_mirror_file_if_changed(target: &Path, content: &[u8]) -> Result<(), App
         let mut f = OpenOptions::new().write(true).truncate(true).open(&tmp)?;
         f.write_all(content)?;
         f.sync_all()?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        set_mode_if_supported(&tmp, 0o600)?;
         fs::rename(&tmp, target)?;
         Ok(())
     })();
@@ -2228,7 +2235,7 @@ fn backup_existing_tool_file(paths: &Paths, target: &Path) -> Result<(), AppErro
     let fname = target.file_name().and_then(|s| s.to_str()).unwrap_or("note.md");
     let dst = reserve_file(&backup_dir, |suf| format!("{fname}.{stamp}{suf}"))?;
     fs::copy(target, &dst)?;
-    fs::set_permissions(&dst, fs::Permissions::from_mode(0o600))?;
+    set_mode_if_supported(&dst, 0o600)?;
     let meta_path = dst.with_file_name(format!(
         "{}.meta.json",
         dst.file_name().and_then(|s| s.to_str()).unwrap_or("")
@@ -2256,7 +2263,7 @@ fn backup_existing_config_file(paths: &Paths) -> Result<(), AppError> {
     let stamp = file_stamp_now();
     let dst = reserve_file(&backup_dir, |suf| format!("config.json.{stamp}{suf}"))?;
     fs::copy(&cfg_path, &dst)?;
-    fs::set_permissions(&dst, fs::Permissions::from_mode(0o600))?;
+    set_mode_if_supported(&dst, 0o600)?;
     Ok(())
 }
 
@@ -2677,7 +2684,7 @@ pub fn restore_from_github(paths: &Paths, opts: &RestoreOptions) -> Result<Resto
                         if !opts.dry_run {
                             let archived = stamped_file(&paths.history(), stem)?;
                             fs::copy(&target, &archived)?;
-                            fs::set_permissions(&archived, fs::Permissions::from_mode(0o600))?;
+                            set_mode_if_supported(&archived, 0o600)?;
                             atomic_write_text(&target, &norm_in, 0o600)?;
                         }
                         report.shared_notes.overwritten += 1;
@@ -2804,12 +2811,13 @@ enum WatchKind {
     SharedDir,
     CreateOnlyDir,
     ToolMemoryDir,
+    StorageConfigDir,
 }
 
 impl WatchKind {
     fn mask(self) -> u32 {
         match self {
-            Self::DataRoot | Self::SharedDir | Self::ToolMemoryDir => {
+            Self::DataRoot | Self::SharedDir | Self::ToolMemoryDir | Self::StorageConfigDir => {
                 libc::IN_CLOSE_WRITE
                     | libc::IN_MOVED_TO
                     | libc::IN_DELETE
@@ -2894,6 +2902,9 @@ impl InotifyWatcher {
 
     fn register_all(&mut self, paths: &Paths, cfg: &GitHubBackupConfig) {
         self.reset();
+        if let Some(cfg_dir) = paths.storage_config().parent() {
+            self.watch(cfg_dir, WatchKind::StorageConfigDir);
+        }
         self.watch(&paths.data, WatchKind::DataRoot);
         if !cfg.enabled || !cfg.auto_backup {
             return;
@@ -3028,16 +3039,17 @@ pub fn watch_and_backup(paths: &Paths) -> Result<i32, AppError> {
         libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
     }
 
-    if !paths.github_config().is_file() {
+    let mut cur_paths = paths.clone();
+    if !cur_paths.github_config().is_file() {
         return Ok(0);
     }
-    let mut cfg = load_github_config(paths)?;
+    let mut cfg = load_github_config(&cur_paths)?;
     let mut watcher = InotifyWatcher::new()?;
-    watcher.register_all(paths, &cfg);
+    watcher.register_all(&cur_paths, &cfg);
 
     if cfg.enabled && cfg.auto_backup {
         let _ = sync_with_lock(
-            paths,
+            &cur_paths,
             &SyncOptions {
                 push: true,
                 background: false,
@@ -3053,7 +3065,7 @@ pub fn watch_and_backup(paths: &Paths) -> Result<i32, AppError> {
     let mut buf = [0u64; 512];
 
     while !WATCH_STOP.load(Ordering::SeqCst) {
-        if !paths.github_config().is_file() {
+        if !cur_paths.github_config().is_file() {
             break;
         }
 
@@ -3074,6 +3086,7 @@ pub fn watch_and_backup(paths: &Paths) -> Result<i32, AppError> {
         if prc > 0 && (pfd.revents & libc::POLLIN) != 0 {
             let mut need_rescan = false;
             let mut config_touched = false;
+            let mut storage_touched = false;
 
             loop {
                 let n = unsafe {
@@ -3165,9 +3178,14 @@ pub fn watch_and_backup(paths: &Paths) -> Result<i32, AppError> {
                             }
                         }
                         WatchKind::ToolMemoryDir => {
-                            if is_relevant_tool_event(paths, &dir_path, &name) {
+                            if is_relevant_tool_event(&cur_paths, &dir_path, &name) {
                                 dirty_reason = Some(format!("ツール記憶の更新 ({name})"));
                                 dirty_since = Some(Instant::now());
+                            }
+                        }
+                        WatchKind::StorageConfigDir => {
+                            if name == "storage.json" {
+                                storage_touched = true;
                             }
                         }
                         WatchKind::CreateOnlyDir => {}
@@ -3175,11 +3193,24 @@ pub fn watch_and_backup(paths: &Paths) -> Result<i32, AppError> {
                 }
             }
 
+            if storage_touched && !Paths::is_data_dir_overridden_by_env() {
+                let next_data = Paths::read_configured_data_dir(
+                    &cur_paths.storage_config(),
+                    &cur_paths.home,
+                )
+                .unwrap_or_else(|| cur_paths.default_data_dir());
+                if next_data != cur_paths.data {
+                    cur_paths.data = next_data;
+                    config_touched = true;
+                    need_rescan = true;
+                }
+            }
+
             if config_touched {
-                if !paths.github_config().is_file() {
+                if !cur_paths.github_config().is_file() {
                     break;
                 }
-                if let Ok(new_cfg) = load_github_config(paths) {
+                if let Ok(new_cfg) = load_github_config(&cur_paths) {
                     cfg = new_cfg;
                     need_rescan = true;
                     dirty_since = Some(Instant::now());
@@ -3187,7 +3218,7 @@ pub fn watch_and_backup(paths: &Paths) -> Result<i32, AppError> {
                 }
             }
             if need_rescan {
-                watcher.register_all(paths, &cfg);
+                watcher.register_all(&cur_paths, &cfg);
             }
         }
 
@@ -3197,7 +3228,7 @@ pub fn watch_and_backup(paths: &Paths) -> Result<i32, AppError> {
                 let reason = dirty_reason.take().unwrap_or_else(|| "ファイル変更".into());
                 if cfg.enabled && cfg.auto_backup {
                     let _ = sync_with_lock(
-                        paths,
+                        &cur_paths,
                         &SyncOptions {
                             push: true,
                             background: false,
@@ -3211,10 +3242,10 @@ pub fn watch_and_backup(paths: &Paths) -> Result<i32, AppError> {
         } else if last_retry.elapsed() >= WATCH_RETRY_INTERVAL {
             last_retry = Instant::now();
             if cfg.enabled && cfg.auto_backup {
-                let st = read_github_status(paths);
+                let st = read_github_status(&cur_paths);
                 if st.pending_commits > 0 || st.last_status == "error" {
                     let _ = sync_with_lock(
-                        paths,
+                        &cur_paths,
                         &SyncOptions {
                             push: true,
                             background: false,

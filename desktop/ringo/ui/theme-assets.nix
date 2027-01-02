@@ -510,9 +510,15 @@ EOF
     grep -q 'Ringo-Light-blue' "$rs_cfg/gtk-4.0/settings.ini"
     grep -q 'RingoAccentLight-blue' "$rs_cfg/Kvantum/kvantum.kvconfig"
     test -f "$rs_state/ringo-appearance-apply/accent.json"
+    test -f "$rs_cfg/opencode/themes/ringo.json"
+    test -f "$rs_cfg/opencode/cli.json"
+    grep -q '"id": "ringo"' "$rs_cfg/opencode/themes/ringo.json"
+    grep -q '"name": "ringo"' "$rs_cfg/opencode/cli.json"
+    grep -q '"mode": "light"' "$rs_cfg/opencode/cli.json"
     HOME="$rs_home" XDG_CONFIG_HOME="$rs_cfg" XDG_DATA_HOME="$rs_data" XDG_STATE_HOME="$rs_state" \
       PATH="$rs_mock:$PATH" "$out/bin/ringo-appearance-apply" dark > /dev/null
     grep -q 'Ringo-Dark-blue' "$rs_cfg/gtk-4.0/settings.ini"
+    grep -q '"mode": "dark"' "$rs_cfg/opencode/cli.json"
   '';
 
   # Chromium currently selects native Wayland inside the Google Chrome

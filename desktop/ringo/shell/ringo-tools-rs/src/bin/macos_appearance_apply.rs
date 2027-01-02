@@ -195,6 +195,9 @@ fn main() -> ExitCode {
                 if result.host_ghostty_changed {
                     desktop_tools_rs::console_theme::reload_running_ghostty();
                 }
+                if result.host_opencode_changed {
+                    desktop_tools_rs::opencode_theme::reload_running_opencode();
+                }
             }
 
             let remaining = measure_appearance_caches();
@@ -254,6 +257,9 @@ fn main() -> ExitCode {
     }
     if result.host_ghostty_changed {
         desktop_tools_rs::console_theme::reload_running_ghostty();
+    }
+    if result.host_opencode_changed {
+        desktop_tools_rs::opencode_theme::reload_running_opencode();
     }
 
     if !result.changed.is_empty() {

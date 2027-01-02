@@ -24,7 +24,7 @@ pub fn tools_schema() -> Value {
     json!([
         {
             "name": "memory_search",
-            "description": "このPCの全エージェント (Claude Code / Codex / OpenCode / Antigravity) の記憶を検索する。作業や執筆の前に、対象の固有名で呼ぶ。query を省くと最近の記録。",
+            "description": "このPCの全エージェント (Claude Code / Codex / OpenCode / Antigravity / 登録済み外部記憶) の記憶を検索する。作業や執筆の前に、対象の固有名で呼ぶ。query を省くと最近の記録。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -32,7 +32,7 @@ pub fn tools_schema() -> Value {
                     "limit": {"type": "integer"},
                     "source": {
                         "type": "string",
-                        "enum": ["shared", "claude", "codex", "opencode", "antigravity"]
+                        "enum": ["shared", "claude", "codex", "opencode", "antigravity", "external"]
                     }
                 }
             },
@@ -524,7 +524,15 @@ pub fn serve(paths: &Paths, agent: &str) -> i32 {
                 let Ok(val) = serde_json::from_str::<Value>(&body) else {
                     continue;
                 };
-                if let Some(reply) = handle_message(&val, paths, agent, &cwd) {
+                let mut active_paths = paths.clone();
+                if !Paths::is_data_dir_overridden_by_env() {
+                    active_paths.data = Paths::read_configured_data_dir(
+                        &active_paths.storage_config(),
+                        &active_paths.home,
+                    )
+                    .unwrap_or_else(|| active_paths.default_data_dir());
+                }
+                if let Some(reply) = handle_message(&val, &active_paths, agent, &cwd) {
                     let _ = write_reply(&mut writer, framing, &reply);
                 }
             }

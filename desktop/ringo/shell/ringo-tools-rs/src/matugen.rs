@@ -3370,6 +3370,7 @@ pub fn apply_multicolor(
     gsettings_set_if_diff(INTERFACE_SCHEMA, "icon-theme", active_icon, &mut result);
     crate::console_theme::sync_dynamic_palette(&extraction, &choice, &mut result);
     crate::vscodium_theme::sync_dynamic_palette(&extraction, &choice, mode, &mut result);
+    crate::opencode_theme::sync_dynamic_palette(&extraction, &choice, mode, &mut result);
 
     // 6. Fast Flatpak Mirror (only lightweight Kvantum, Fcitx5, qtct, and gtk4 matugen-colors.css).
     let resolved_root = fs::canonicalize(root_path).ok();

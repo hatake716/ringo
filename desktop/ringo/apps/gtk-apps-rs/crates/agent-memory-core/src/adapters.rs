@@ -14,9 +14,29 @@ use rusqlite::{Connection, OpenFlags};
 use sha1::{Digest, Sha1};
 
 use crate::frontmatter::parse as parse_frontmatter;
+use crate::notes::normalize_name;
 use crate::paths::{AppError, Paths};
+use crate::storage::{
+    detect_directory_format, expand_user_path, load_storage_settings_lossy, CustomSourceConfig,
+    CustomSourceFormat,
+};
 
-pub const SOURCE_ORDER: [&str; 5] = ["shared", "claude", "codex", "opencode", "antigravity"];
+pub const SOURCE_ORDER: [&str; 6] = [
+    "shared",
+    "claude",
+    "codex",
+    "opencode",
+    "antigravity",
+    "external",
+];
+
+fn format_scoped_id(source: &str, prefix: &str, suffix: &str) -> String {
+    if prefix.is_empty() {
+        format!("{source}:{suffix}")
+    } else {
+        format!("{source}:{prefix}/{suffix}")
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Doc {
@@ -35,10 +55,24 @@ pub struct Doc {
 #[derive(Debug, Clone)]
 pub enum UnitLoader {
     SharedNote { path: PathBuf },
-    ClaudeNote { path: PathBuf, slug: String },
-    CodexSummary { v2: PathBuf, v1: PathBuf },
-    CodexHandbook { path: PathBuf },
-    CodexRollout { path: PathBuf },
+    ClaudeNote {
+        path: PathBuf,
+        slug: String,
+        doc_id: String,
+    },
+    CodexSummary {
+        v2: PathBuf,
+        v1: PathBuf,
+        id_prefix: String,
+    },
+    CodexHandbook {
+        path: PathBuf,
+        id_prefix: String,
+    },
+    CodexRollout {
+        path: PathBuf,
+        id_prefix: String,
+    },
     CodexNote { path: PathBuf, key: String },
     CodexSkill { path: PathBuf, key: String },
     CodexThread {
@@ -49,10 +83,12 @@ pub enum UnitLoader {
         cwd: String,
         updated_at_ms: i64,
         rollout_path: String,
+        id_prefix: String,
     },
     OpenCodeSession {
         db_path: PathBuf,
         sid: String,
+        doc_id: String,
         title: String,
         project: String,
         time_updated: i64,
@@ -60,6 +96,7 @@ pub enum UnitLoader {
     AntigravitySession {
         brain_root: PathBuf,
         cid: String,
+        doc_id: String,
         title: String,
         preview: String,
         project: String,
@@ -71,6 +108,13 @@ pub enum UnitLoader {
         doc_id: String,
         project: String,
         fallback: String,
+    },
+    ExternalMd {
+        path: PathBuf,
+        doc_id: String,
+        project: String,
+        source_label: String,
+        custom_source_id: String,
     },
 }
 
@@ -92,10 +136,10 @@ impl UnitLoader {
     pub fn load(&self) -> Result<Vec<Doc>, AppError> {
         match self {
             Self::SharedNote { path } => load_shared_note(path),
-            Self::ClaudeNote { path, slug } => load_claude_note(path, slug),
-            Self::CodexSummary { v2, v1 } => load_codex_summary(v2, v1),
-            Self::CodexHandbook { path } => load_codex_handbook(path),
-            Self::CodexRollout { path } => load_codex_rollout(path),
+            Self::ClaudeNote { path, slug, doc_id } => load_claude_note(path, slug, doc_id),
+            Self::CodexSummary { v2, v1, id_prefix } => load_codex_summary(v2, v1, id_prefix),
+            Self::CodexHandbook { path, id_prefix } => load_codex_handbook(path, id_prefix),
+            Self::CodexRollout { path, id_prefix } => load_codex_rollout(path, id_prefix),
             Self::CodexNote { path, key } => load_codex_note(path, key),
             Self::CodexSkill { path, key } => load_codex_skill(path, key),
             Self::CodexThread {
@@ -106,6 +150,7 @@ impl UnitLoader {
                 cwd,
                 updated_at_ms,
                 rollout_path,
+                id_prefix,
             } => Ok(load_codex_thread(
                 db_path,
                 tid,
@@ -114,17 +159,20 @@ impl UnitLoader {
                 cwd,
                 *updated_at_ms,
                 rollout_path,
+                id_prefix,
             )),
             Self::OpenCodeSession {
                 db_path,
                 sid,
+                doc_id,
                 title,
                 project,
                 time_updated,
-            } => load_opencode_session(db_path, sid, title, project, *time_updated),
+            } => load_opencode_session(db_path, sid, doc_id, title, project, *time_updated),
             Self::AntigravitySession {
                 brain_root,
                 cid,
+                doc_id,
                 title,
                 preview,
                 project,
@@ -133,6 +181,7 @@ impl UnitLoader {
             } => Ok(load_antigravity_session(
                 brain_root,
                 cid,
+                doc_id,
                 title,
                 preview,
                 project,
@@ -145,6 +194,13 @@ impl UnitLoader {
                 project,
                 fallback,
             } => load_antigravity_md(path, doc_id, project, fallback),
+            Self::ExternalMd {
+                path,
+                doc_id,
+                project,
+                source_label,
+                custom_source_id,
+            } => load_external_md(path, doc_id, project, source_label, custom_source_id),
         }
     }
 }
@@ -380,7 +436,7 @@ pub fn shared_units(paths: &Paths) -> Vec<Unit> {
 
 // --- claude -----------------------------------------------------------------
 
-fn load_claude_note(path: &Path, slug: &str) -> Result<Vec<Doc>, AppError> {
+fn load_claude_note(path: &Path, slug: &str, doc_id: &str) -> Result<Vec<Doc>, AppError> {
     let text = read_lossy(path)?;
     let st = fs::metadata(path).ok();
     let (meta, body) = parse_frontmatter(&text);
@@ -397,7 +453,7 @@ fn load_claude_note(path: &Path, slug: &str) -> Result<Vec<Doc>, AppError> {
         }
     }
     Ok(vec![Doc {
-        id: format!("claude:{slug}/{stem}"),
+        id: doc_id.to_string(),
         source: "claude".to_string(),
         kind: "memory".to_string(),
         title: meta
@@ -414,36 +470,112 @@ fn load_claude_note(path: &Path, slug: &str) -> Result<Vec<Doc>, AppError> {
     }])
 }
 
-pub fn claude_units(paths: &Paths) -> Vec<Unit> {
-    let root = paths.home.join(".claude/projects");
-    if !root.is_dir() {
-        return Vec::new();
-    }
-    let mut units = Vec::new();
-    for slug_dir in sorted_subdirs(&root) {
-        let mem_dir = slug_dir.join("memory");
-        if !mem_dir.is_dir() {
+fn push_claude_mem_dir_units(mem_dir: &Path, slug: &str, id_prefix: &str, units: &mut Vec<Unit>) {
+    let md_files = sorted_md_files(mem_dir);
+    let has_non_index = md_files
+        .iter()
+        .any(|p| p.file_name().and_then(|s| s.to_str()) != Some("MEMORY.md"));
+    for path in md_files {
+        if has_non_index && path.file_name().and_then(|s| s.to_str()) == Some("MEMORY.md") {
             continue;
         }
-        let slug = slug_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
-        for path in sorted_md_files(&mem_dir) {
-            if path.file_name().and_then(|s| s.to_str()) == Some("MEMORY.md") {
+        let Ok(st) = fs::metadata(&path) else {
+            continue;
+        };
+        let stem = file_stem(&path);
+        let doc_id = format_scoped_id("claude", id_prefix, &format!("{slug}/{stem}"));
+        units.push(Unit {
+            key: doc_id.clone(),
+            source: "claude".to_string(),
+            fingerprint: fingerprint_of(&st),
+            loader: UnitLoader::ClaudeNote {
+                path,
+                slug: slug.to_string(),
+                doc_id,
+            },
+        });
+    }
+}
+
+pub fn collect_claude_units_from_dir(dir: &Path, id_prefix: Option<&str>) -> Vec<Unit> {
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let prefix = id_prefix.unwrap_or("");
+    let mut units = Vec::new();
+
+    let projects_dir = dir.join("projects");
+    if projects_dir.is_dir() {
+        for slug_dir in sorted_subdirs(&projects_dir) {
+            let mem_dir = slug_dir.join("memory");
+            if !mem_dir.is_dir() {
                 continue;
             }
-            let Ok(st) = fs::metadata(&path) else {
-                continue;
-            };
-            let stem = file_stem(&path);
-            units.push(Unit {
-                key: format!("claude:{slug}/{stem}"),
-                source: "claude".to_string(),
-                fingerprint: fingerprint_of(&st),
-                loader: UnitLoader::ClaudeNote { path, slug: slug.clone() },
-            });
+            let slug = slug_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            push_claude_mem_dir_units(&mem_dir, &slug, prefix, &mut units);
+        }
+        return units;
+    }
+
+    if dir.file_name().and_then(|s| s.to_str()) == Some(".claude") {
+        return units;
+    }
+
+    let mut found_sub_memory = false;
+    for sub in sorted_subdirs(dir) {
+        let mem_dir = sub.join("memory");
+        if mem_dir.is_dir() {
+            found_sub_memory = true;
+            let slug = sub
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            push_claude_mem_dir_units(&mem_dir, &slug, prefix, &mut units);
+        }
+    }
+    if found_sub_memory {
+        return units;
+    }
+
+    let direct_mem = dir.join("memory");
+    let slug = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("claude")
+        .to_string();
+    if direct_mem.is_dir() {
+        push_claude_mem_dir_units(&direct_mem, &slug, prefix, &mut units);
+        return units;
+    }
+
+    push_claude_mem_dir_units(dir, &slug, prefix, &mut units);
+    units
+}
+
+pub fn claude_units(paths: &Paths) -> Vec<Unit> {
+    let projects_dir = paths.home.join(".claude/projects");
+    let mut units = if projects_dir.is_dir() {
+        collect_claude_units_from_dir(&paths.home.join(".claude"), None)
+    } else {
+        Vec::new()
+    };
+    for src in load_storage_settings_lossy(paths).custom_sources {
+        if !src.enabled {
+            continue;
+        }
+        let dir = expand_user_path(&src.path, &paths.home);
+        if dir.is_dir() {
+            units.extend(collect_units_for_custom_source(
+                &src,
+                &paths.home,
+                Some("claude"),
+            ));
         }
     }
     units
@@ -461,9 +593,9 @@ fn codex_roots(paths: &Paths) -> [PathBuf; 2] {
     [base.join("memories_v2"), base.join("memories")]
 }
 
-fn codex_summary_doc(heading: &str, body: &str, path: &Path, updated: f64) -> Doc {
+fn codex_summary_doc(heading: &str, body: &str, path: &Path, updated: f64, id_prefix: &str) -> Doc {
     Doc {
-        id: format!("codex:summary/{}", sha1_head(heading, 10)),
+        id: format_scoped_id("codex", id_prefix, &format!("summary/{}", sha1_head(heading, 10))),
         source: "codex".to_string(),
         kind: "memory".to_string(),
         title: format!("Codex の要約: {heading}"),
@@ -496,7 +628,7 @@ fn parse_codex_summary_sections(text: &str) -> Vec<(String, Vec<String>)> {
     sections
 }
 
-fn load_codex_summary(v2_path: &Path, v1_path: &Path) -> Result<Vec<Doc>, AppError> {
+fn load_codex_summary(v2_path: &Path, v1_path: &Path, id_prefix: &str) -> Result<Vec<Doc>, AppError> {
     let mut docs = Vec::new();
     if v2_path.is_file() {
         let text_v2 = read_lossy(v2_path)?;
@@ -537,7 +669,7 @@ fn load_codex_summary(v2_path: &Path, v1_path: &Path) -> Result<Vec<Doc>, AppErr
                     }
                 }
             }
-            docs.push(codex_summary_doc(&heading, &body_text, v2_path, updated));
+            docs.push(codex_summary_doc(&heading, &body_text, v2_path, updated, id_prefix));
         }
         return Ok(docs);
     }
@@ -546,13 +678,19 @@ fn load_codex_summary(v2_path: &Path, v1_path: &Path) -> Result<Vec<Doc>, AppErr
         let text_v1 = read_lossy(v1_path)?;
         let updated = fs::metadata(v1_path).ok().as_ref().map(mtime_secs).unwrap_or(0.0);
         for (heading, lines) in parse_codex_summary_sections(&text_v1) {
-            docs.push(codex_summary_doc(&heading, &lines.join("\n"), v1_path, updated));
+            docs.push(codex_summary_doc(
+                &heading,
+                &lines.join("\n"),
+                v1_path,
+                updated,
+                id_prefix,
+            ));
         }
     }
     Ok(docs)
 }
 
-fn load_codex_handbook(path: &Path) -> Result<Vec<Doc>, AppError> {
+fn load_codex_handbook(path: &Path, id_prefix: &str) -> Result<Vec<Doc>, AppError> {
     static SCOPE_RE: OnceLock<Regex> = OnceLock::new();
     static CWD_RE: OnceLock<Regex> = OnceLock::new();
     static DATE_RE: OnceLock<Regex> = OnceLock::new();
@@ -605,7 +743,7 @@ fn load_codex_handbook(path: &Path) -> Result<Vec<Doc>, AppError> {
             updated = d;
         }
         docs.push(Doc {
-            id: format!("codex:handbook/{}", sha1_head(&title, 10)),
+            id: format_scoped_id("codex", id_prefix, &format!("handbook/{}", sha1_head(&title, 10))),
             source: "codex".to_string(),
             kind: "memory".to_string(),
             title,
@@ -620,7 +758,7 @@ fn load_codex_handbook(path: &Path) -> Result<Vec<Doc>, AppError> {
     Ok(docs)
 }
 
-fn load_codex_rollout(path: &Path) -> Result<Vec<Doc>, AppError> {
+fn load_codex_rollout(path: &Path, id_prefix: &str) -> Result<Vec<Doc>, AppError> {
     static FIELD_RE: OnceLock<Regex> = OnceLock::new();
     let field_re = FIELD_RE.get_or_init(|| Regex::new(r"^([A-Za-z_]+):[ \t]*(.*)$").unwrap());
 
@@ -671,7 +809,7 @@ fn load_codex_rollout(path: &Path) -> Result<Vec<Doc>, AppError> {
     }
 
     Ok(vec![Doc {
-        id: format!("codex:rollout/{prefix}"),
+        id: format_scoped_id("codex", id_prefix, &format!("rollout/{prefix}")),
         source: "codex".to_string(),
         kind: "summary".to_string(),
         title,
@@ -745,6 +883,7 @@ fn read_tail_lossy(path: &Path, max_bytes: u64) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_codex_thread(
     db_path: &Path,
     tid: &str,
@@ -753,6 +892,7 @@ fn load_codex_thread(
     cwd: &str,
     updated_at_ms: i64,
     rollout_path: &str,
+    id_prefix: &str,
 ) -> Vec<Doc> {
     let msg = first_user_message;
     let doc_title = {
@@ -830,7 +970,7 @@ fn load_codex_thread(
         serde_json::Value::String(rollout_path.to_string()),
     );
     vec![Doc {
-        id: format!("codex:thread/{tid}"),
+        id: format_scoped_id("codex", id_prefix, &format!("thread/{tid}")),
         source: "codex".to_string(),
         kind: "session".to_string(),
         title: doc_title,
@@ -867,7 +1007,7 @@ fn latest_codex_state_db(codex_dir: &Path) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-fn codex_summarized_thread_ids(roots: &[PathBuf; 2]) -> HashSet<String> {
+fn codex_summarized_thread_ids(roots: &[PathBuf]) -> HashSet<String> {
     static TID_RE: OnceLock<Regex> = OnceLock::new();
     let tid_re = TID_RE.get_or_init(|| Regex::new(r"^thread_id:[ \t]*(.+)$").unwrap());
     let mut ids = HashSet::new();
@@ -899,36 +1039,68 @@ fn codex_summarized_thread_ids(roots: &[PathBuf; 2]) -> HashSet<String> {
     ids
 }
 
-pub fn codex_units(paths: &Paths) -> Vec<Unit> {
-    let roots = codex_roots(paths);
+pub fn collect_codex_units_from_dir(
+    dir: &Path,
+    home: &Path,
+    id_prefix: Option<&str>,
+) -> Vec<Unit> {
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let prefix_str = id_prefix.unwrap_or("").to_string();
+    let roots: Vec<PathBuf> = if dir.join("memories_v2").is_dir() || dir.join("memories").is_dir() {
+        vec![dir.join("memories_v2"), dir.join("memories")]
+    } else {
+        vec![dir.to_path_buf()]
+    };
     let mut units = Vec::new();
 
-    let v2_summary = roots[0].join("memory_summary.md");
-    let v1_summary = roots[1].join("memory_summary.md");
-    let st_v2 = fs::metadata(&v2_summary).ok();
-    let st_v1 = fs::metadata(&v1_summary).ok();
-    if st_v2.is_some() || st_v1.is_some() {
-        let fp_v2 = st_v2.as_ref().map_or_else(|| "-".into(), fingerprint_of);
-        let fp_v1 = st_v1.as_ref().map_or_else(|| "-".into(), fingerprint_of);
-        units.push(Unit {
-            key: "codex:summary".to_string(),
-            source: "codex".to_string(),
-            fingerprint: format!("{fp_v2}|{fp_v1}"),
-            loader: UnitLoader::CodexSummary {
-                v2: v2_summary,
-                v1: v1_summary,
-            },
-        });
+    if roots.len() >= 2 {
+        let v2_summary = roots[0].join("memory_summary.md");
+        let v1_summary = roots[1].join("memory_summary.md");
+        let st_v2 = fs::metadata(&v2_summary).ok();
+        let st_v1 = fs::metadata(&v1_summary).ok();
+        if st_v2.is_some() || st_v1.is_some() {
+            let fp_v2 = st_v2.as_ref().map_or_else(|| "-".into(), fingerprint_of);
+            let fp_v1 = st_v1.as_ref().map_or_else(|| "-".into(), fingerprint_of);
+            units.push(Unit {
+                key: format_scoped_id("codex", &prefix_str, "summary"),
+                source: "codex".to_string(),
+                fingerprint: format!("{fp_v2}|{fp_v1}"),
+                loader: UnitLoader::CodexSummary {
+                    v2: v2_summary,
+                    v1: v1_summary,
+                    id_prefix: prefix_str.clone(),
+                },
+            });
+        }
+    } else if let Some(root) = roots.first() {
+        let summary_path = root.join("memory_summary.md");
+        if let Ok(st) = fs::metadata(&summary_path) {
+            units.push(Unit {
+                key: format_scoped_id("codex", &prefix_str, "summary"),
+                source: "codex".to_string(),
+                fingerprint: format!("{}|-", fingerprint_of(&st)),
+                loader: UnitLoader::CodexSummary {
+                    v2: summary_path,
+                    v1: PathBuf::new(),
+                    id_prefix: prefix_str.clone(),
+                },
+            });
+        }
     }
 
     for root in &roots {
         let hb = root.join("MEMORY.md");
         if let Ok(st) = fs::metadata(&hb) {
             units.push(Unit {
-                key: "codex:handbook".to_string(),
+                key: format_scoped_id("codex", &prefix_str, "handbook"),
                 source: "codex".to_string(),
                 fingerprint: fingerprint_of(&st),
-                loader: UnitLoader::CodexHandbook { path: hb },
+                loader: UnitLoader::CodexHandbook {
+                    path: hb,
+                    id_prefix: prefix_str.clone(),
+                },
             });
             break;
         }
@@ -964,10 +1136,13 @@ pub fn codex_units(paths: &Paths) -> Vec<Unit> {
     for (prefix, (path, st, _)) in chosen {
         let fp = format!("{}:{}", path.display(), fingerprint_of(&st));
         units.push(Unit {
-            key: format!("codex:rollout/{prefix}"),
+            key: format_scoped_id("codex", &prefix_str, &format!("rollout/{prefix}")),
             source: "codex".to_string(),
             fingerprint: fp,
-            loader: UnitLoader::CodexRollout { path },
+            loader: UnitLoader::CodexRollout {
+                path,
+                id_prefix: prefix_str.clone(),
+            },
         });
     }
 
@@ -987,7 +1162,7 @@ pub fn codex_units(paths: &Paths) -> Vec<Unit> {
         let Ok(st) = fs::metadata(&path) else {
             continue;
         };
-        let key = format!("codex:note/{}", file_stem(&path));
+        let key = format_scoped_id("codex", &prefix_str, &format!("note/{}", file_stem(&path)));
         units.push(Unit {
             key: key.clone(),
             source: "codex".to_string(),
@@ -1012,7 +1187,7 @@ pub fn codex_units(paths: &Paths) -> Vec<Unit> {
         }
     }
     for (name, (path, st)) in skills {
-        let key = format!("codex:skill/{name}");
+        let key = format_scoped_id("codex", &prefix_str, &format!("skill/{name}"));
         units.push(Unit {
             key: key.clone(),
             source: "codex".to_string(),
@@ -1021,7 +1196,7 @@ pub fn codex_units(paths: &Paths) -> Vec<Unit> {
         });
     }
 
-    if let Some(state_db) = latest_codex_state_db(&paths.home.join(".codex")) {
+    if let Some(state_db) = latest_codex_state_db(dir) {
         if let Ok(conn) = open_readonly(&state_db) {
             if let Ok(mut stmt) = conn.prepare(
                 "SELECT id, title, first_user_message, cwd, updated_at_ms, rollout_path \
@@ -1047,11 +1222,11 @@ pub fn codex_units(paths: &Paths) -> Vec<Unit> {
                         if tid.is_empty()
                             || summarized.contains(&tid)
                             || title.starts_with("Imported session")
-                            || under_temp(&cwd, Some(&paths.home))
+                            || under_temp(&cwd, Some(home))
                         {
                             continue;
                         }
-                        let key = format!("codex:thread/{tid}");
+                        let key = format_scoped_id("codex", &prefix_str, &format!("thread/{tid}"));
                         units.push(Unit {
                             key,
                             source: "codex".to_string(),
@@ -1064,6 +1239,7 @@ pub fn codex_units(paths: &Paths) -> Vec<Unit> {
                                 cwd,
                                 updated_at_ms,
                                 rollout_path,
+                                id_prefix: prefix_str.clone(),
                             },
                         });
                     }
@@ -1072,6 +1248,24 @@ pub fn codex_units(paths: &Paths) -> Vec<Unit> {
         }
     }
 
+    units
+}
+
+pub fn codex_units(paths: &Paths) -> Vec<Unit> {
+    let mut units = collect_codex_units_from_dir(&paths.home.join(".codex"), &paths.home, None);
+    for src in load_storage_settings_lossy(paths).custom_sources {
+        if !src.enabled {
+            continue;
+        }
+        let dir = expand_user_path(&src.path, &paths.home);
+        if dir.is_dir() {
+            units.extend(collect_units_for_custom_source(
+                &src,
+                &paths.home,
+                Some("codex"),
+            ));
+        }
+    }
     units
 }
 
@@ -1084,6 +1278,7 @@ fn opencode_db_path(paths: &Paths) -> PathBuf {
 fn load_opencode_session(
     db: &Path,
     sid: &str,
+    doc_id: &str,
     title: &str,
     project: &str,
     time_updated: i64,
@@ -1199,7 +1394,7 @@ fn load_opencode_session(
     }
 
     Ok(vec![Doc {
-        id: format!("opencode:{sid}"),
+        id: doc_id.to_string(),
         source: "opencode".to_string(),
         kind: "session".to_string(),
         title: title.to_string(),
@@ -1212,12 +1407,16 @@ fn load_opencode_session(
     }])
 }
 
-pub fn opencode_units(paths: &Paths) -> Result<Vec<Unit>, AppError> {
-    let db = opencode_db_path(paths);
+pub fn collect_opencode_units_from_db(
+    db: &Path,
+    home: &Path,
+    id_prefix: Option<&str>,
+) -> Result<Vec<Unit>, AppError> {
     if !db.is_file() {
         return Ok(Vec::new());
     }
-    let conn = open_readonly(&db)?;
+    let prefix = id_prefix.unwrap_or("");
+    let conn = open_readonly(db)?;
     let mut stmt = conn
         .prepare(
             "SELECT s.id, s.title, s.directory, s.time_updated, p.worktree, \
@@ -1247,25 +1446,45 @@ pub fn opencode_units(paths: &Paths) -> Result<Vec<Unit>, AppError> {
             Some(wt) if !wt.is_empty() && wt != "/" => wt.to_string(),
             _ => directory.clone(),
         };
-        if under_temp(&project, Some(&paths.home)) || under_temp(&directory, Some(&paths.home)) {
+        if under_temp(&project, Some(home)) || under_temp(&directory, Some(home)) {
             continue;
         }
         let fp_time = match msg_updated {
             Some(mu) if mu > time_updated => mu,
             _ => time_updated,
         };
+        let doc_id = format_scoped_id("opencode", prefix, &sid);
         units.push(Unit {
-            key: format!("opencode:{sid}"),
+            key: doc_id.clone(),
             source: "opencode".to_string(),
             fingerprint: fp_time.to_string(),
             loader: UnitLoader::OpenCodeSession {
-                db_path: db.clone(),
+                db_path: db.to_path_buf(),
                 sid,
+                doc_id,
                 title,
                 project,
                 time_updated,
             },
         });
+    }
+    Ok(units)
+}
+
+pub fn opencode_units(paths: &Paths) -> Result<Vec<Unit>, AppError> {
+    let mut units = collect_opencode_units_from_db(&opencode_db_path(paths), &paths.home, None)?;
+    for src in load_storage_settings_lossy(paths).custom_sources {
+        if !src.enabled {
+            continue;
+        }
+        let dir = expand_user_path(&src.path, &paths.home);
+        if dir.is_dir() {
+            units.extend(collect_units_for_custom_source(
+                &src,
+                &paths.home,
+                Some("opencode"),
+            ));
+        }
     }
     Ok(units)
 }
@@ -1322,7 +1541,7 @@ fn antigravity_transcript_in_root(root: &Path, cid: &str) -> Option<(PathBuf, fs
 }
 
 pub fn choose_antigravity_brain<'a>(
-    roots: &'a [PathBuf; 2],
+    roots: &'a [PathBuf],
     cid: &str,
     row_root: &'a Path,
 ) -> (PathBuf, Option<PathBuf>, String) {
@@ -1364,9 +1583,11 @@ pub fn user_request_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?s)<USER_REQUEST>(.*)</USER_REQUEST>").unwrap())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_antigravity_session(
     brain_root: &Path,
     cid: &str,
+    doc_id: &str,
     title: &str,
     preview: &str,
     initial_project: &str,
@@ -1485,7 +1706,7 @@ fn load_antigravity_session(
     }
 
     vec![Doc {
-        id: format!("antigravity:{cid}"),
+        id: doc_id.to_string(),
         source: "antigravity".to_string(),
         kind: "session".to_string(),
         title: title_text,
@@ -1537,11 +1758,15 @@ struct AgyMergedRow {
     project: String,
 }
 
-pub fn antigravity_units(paths: &Paths) -> Result<Vec<Unit>, AppError> {
-    let roots = antigravity_roots(paths);
+pub fn collect_antigravity_units_from_roots(
+    roots: &[PathBuf],
+    home: &Path,
+    id_prefix: Option<&str>,
+) -> Result<Vec<Unit>, AppError> {
+    let prefix = id_prefix.unwrap_or("");
     let mut merged: BTreeMap<String, AgyMergedRow> = BTreeMap::new();
 
-    for root in &roots {
+    for root in roots {
         let db = root.join("conversation_summaries.db");
         if !db.is_file() {
             continue;
@@ -1619,24 +1844,28 @@ pub fn antigravity_units(paths: &Paths) -> Result<Vec<Unit>, AppError> {
     }
 
     let mut units = Vec::new();
+    let mut seen_cids = HashSet::new();
     for (cid, info) in merged {
-        if under_temp(&info.project, Some(&paths.home)) {
+        if under_temp(&info.project, Some(home)) {
             continue;
         }
-        let (brain_root, _, t_fp) = choose_antigravity_brain(&roots, &cid, &info.root);
+        seen_cids.insert(cid.clone());
+        let (brain_root, _, t_fp) = choose_antigravity_brain(roots, &cid, &info.root);
         let fp = format!("{}|{}|{t_fp}", info.last_modified_time, info.step_count);
+        let doc_id = format_scoped_id("antigravity", prefix, &cid);
         units.push(Unit {
-            key: format!("antigravity:{cid}"),
+            key: doc_id.clone(),
             source: "antigravity".to_string(),
             fingerprint: fp,
             loader: UnitLoader::AntigravitySession {
                 brain_root: brain_root.clone(),
                 cid: cid.clone(),
+                doc_id,
                 title: info.title,
                 preview: info.preview,
                 project: info.project.clone(),
                 last_modified_time: info.last_modified_time,
-                home: paths.home.clone(),
+                home: home.to_path_buf(),
             },
         });
 
@@ -1646,7 +1875,7 @@ pub fn antigravity_units(paths: &Paths) -> Result<Vec<Unit>, AppError> {
                 continue;
             };
             let stem = file_stem(&path);
-            let doc_id = format!("antigravity:artifact/{cid}/{stem}");
+            let doc_id = format_scoped_id("antigravity", prefix, &format!("artifact/{cid}/{stem}"));
             units.push(Unit {
                 key: doc_id.clone(),
                 source: "antigravity".to_string(),
@@ -1661,7 +1890,48 @@ pub fn antigravity_units(paths: &Paths) -> Result<Vec<Unit>, AppError> {
         }
     }
 
-    for root in &roots {
+    if !prefix.is_empty() {
+        for root in roots {
+            let brain_root = root.join("brain");
+            if !brain_root.is_dir() {
+                continue;
+            }
+            for cid_dir in sorted_subdirs(&brain_root) {
+                if !cid_dir.is_dir() {
+                    continue;
+                }
+                let cid = cid_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                if cid.is_empty() || seen_cids.contains(&cid) {
+                    continue;
+                }
+                for path in sorted_md_files(&cid_dir) {
+                    let Ok(st) = fs::metadata(&path) else {
+                        continue;
+                    };
+                    let stem = file_stem(&path);
+                    let doc_id =
+                        format_scoped_id("antigravity", prefix, &format!("artifact/{cid}/{stem}"));
+                    units.push(Unit {
+                        key: doc_id.clone(),
+                        source: "antigravity".to_string(),
+                        fingerprint: fingerprint_of(&st),
+                        loader: UnitLoader::AntigravityMd {
+                            path,
+                            doc_id,
+                            project: String::new(),
+                            fallback: stem,
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    for root in roots {
         let know_dir = root.join("knowledge");
         if !know_dir.is_dir() {
             continue;
@@ -1677,7 +1947,11 @@ pub fn antigravity_units(paths: &Paths) -> Result<Vec<Unit>, AppError> {
                 .strip_prefix(&know_dir)
                 .map(|r| r.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_default();
-            let doc_id = format!("antigravity:knowledge/{root_name}/{}", sha1_head(&rel, 10));
+            let doc_id = format_scoped_id(
+                "antigravity",
+                prefix,
+                &format!("knowledge/{root_name}/{}", sha1_head(&rel, 10)),
+            );
             let fname = path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -1700,6 +1974,339 @@ pub fn antigravity_units(paths: &Paths) -> Result<Vec<Unit>, AppError> {
     Ok(units)
 }
 
+pub fn antigravity_units(paths: &Paths) -> Result<Vec<Unit>, AppError> {
+    let roots = antigravity_roots(paths);
+    let mut units = collect_antigravity_units_from_roots(&roots, &paths.home, None)?;
+    for src in load_storage_settings_lossy(paths).custom_sources {
+        if !src.enabled {
+            continue;
+        }
+        let dir = expand_user_path(&src.path, &paths.home);
+        if dir.is_dir() {
+            units.extend(collect_units_for_custom_source(
+                &src,
+                &paths.home,
+                Some("antigravity"),
+            ));
+        }
+    }
+    Ok(units)
+}
+
+// --- external / custom markdown & directory collectors ----------------------
+
+const MAX_EXTERNAL_DEPTH: usize = 8;
+const MAX_EXTERNAL_FILES: usize = 1000;
+const MAX_EXTERNAL_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+fn load_external_md(
+    path: &Path,
+    doc_id: &str,
+    default_project: &str,
+    source_label: &str,
+    custom_source_id: &str,
+) -> Result<Vec<Doc>, AppError> {
+    let text = read_lossy(path)?;
+    let st = fs::metadata(path).ok();
+    let (meta, body) = parse_frontmatter(&text);
+    let md = meta.get_map("metadata");
+    let stem = file_stem(path);
+
+    let title = meta
+        .get_str("name")
+        .or_else(|| meta.get_str("title"))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let h = first_md_heading(&body);
+            if h.is_empty() {
+                stem.clone()
+            } else {
+                h
+            }
+        });
+    let description = meta.get_str("description").unwrap_or("").to_string();
+    let project = md
+        .and_then(|m| m.get_str("project"))
+        .or_else(|| meta.get_str("project"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_project)
+        .to_string();
+    let updated = md
+        .and_then(|m| m.get_str("modified"))
+        .and_then(parse_time)
+        .unwrap_or_else(|| st.as_ref().map(mtime_secs).unwrap_or(0.0));
+
+    let mut note_meta = serde_json::Map::new();
+    if let Some(t) = md.and_then(|m| m.get("type")) {
+        note_meta.insert("type".to_string(), serde_json::Value::String(t.as_str_lossy()));
+    } else {
+        note_meta.insert("type".to_string(), serde_json::Value::String("reference".into()));
+    }
+    if !custom_source_id.is_empty() {
+        note_meta.insert(
+            "custom_source_id".to_string(),
+            serde_json::Value::String(custom_source_id.to_string()),
+        );
+    }
+    if !source_label.is_empty() {
+        note_meta.insert(
+            "custom_source_label".to_string(),
+            serde_json::Value::String(source_label.to_string()),
+        );
+    }
+
+    Ok(vec![Doc {
+        id: doc_id.to_string(),
+        source: "external".to_string(),
+        kind: "memory".to_string(),
+        title,
+        description,
+        body: body.trim().to_string(),
+        project,
+        updated,
+        path: path.to_string_lossy().into_owned(),
+        meta: note_meta,
+    }])
+}
+
+fn is_ignored_external_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "node_modules"
+            | "target"
+            | "dist"
+            | "build"
+            | ".venv"
+            | "__pycache__"
+            | ".cache"
+            | "vendor"
+            | ".idea"
+            | ".vscode"
+            | ".system_generated"
+            | "scratch"
+    )
+}
+
+pub fn collect_markdown_units_from_dir(
+    dir: &Path,
+    src_id: &str,
+    label: &str,
+    default_project: &str,
+) -> Vec<Unit> {
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > MAX_EXTERNAL_DEPTH || files.len() >= MAX_EXTERNAL_FILES {
+            break;
+        }
+        let Ok(rd) = fs::read_dir(&cur) else {
+            continue;
+        };
+        let mut ents: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        ents.sort();
+        for p in ents {
+            if p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+                continue;
+            }
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if p.is_dir() {
+                if is_ignored_external_dir(name) {
+                    continue;
+                }
+                if name.starts_with('.')
+                    && !matches!(name, ".cursor" | ".claude" | ".windsurf" | ".cline")
+                {
+                    continue;
+                }
+                stack.push((p, depth + 1));
+            } else if p.is_file() {
+                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                if matches!(ext, "md" | "markdown" | "mdc") {
+                    files.push(p);
+                    if files.len() >= MAX_EXTERNAL_FILES {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    files.sort();
+
+    let mut units = Vec::new();
+    for path in files {
+        let Ok(st) = fs::metadata(&path) else {
+            continue;
+        };
+        if st.len() == 0 || st.len() > MAX_EXTERNAL_FILE_BYTES {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(dir)
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+        let stem_clean = normalize_name(&file_stem(&path)).unwrap_or_else(|_| "doc".to_string());
+        let doc_id = format!("external:{src_id}/{stem_clean}-{}", sha1_head(&rel, 8));
+        units.push(Unit {
+            key: doc_id.clone(),
+            source: "external".to_string(),
+            fingerprint: fingerprint_of(&st),
+            loader: UnitLoader::ExternalMd {
+                path,
+                doc_id,
+                project: default_project.to_string(),
+                source_label: label.to_string(),
+                custom_source_id: src_id.to_string(),
+            },
+        });
+    }
+    units
+}
+
+pub fn collect_units_from_external_dir(
+    dir: &Path,
+    format: CustomSourceFormat,
+    src_id: &str,
+    label: &str,
+    default_project: &str,
+    home: &Path,
+    id_prefix: Option<&str>,
+    only_source: Option<&str>,
+) -> Vec<Unit> {
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let eff = match format {
+        CustomSourceFormat::Auto => detect_directory_format(dir)
+            .map(|d| d.detected_format)
+            .unwrap_or(CustomSourceFormat::Markdown),
+        other => other,
+    };
+
+    let want = |target: &str| only_source.is_none_or(|s| s == target);
+    let mut out = Vec::new();
+    match eff {
+        CustomSourceFormat::Claude => {
+            if want("claude") {
+                out.extend(collect_claude_units_from_dir(dir, id_prefix));
+            }
+        }
+        CustomSourceFormat::Codex => {
+            if want("codex") {
+                out.extend(collect_codex_units_from_dir(dir, home, id_prefix));
+            }
+        }
+        CustomSourceFormat::OpenCode => {
+            if want("opencode") {
+                let db = dir.join("opencode.db");
+                if db.is_file() {
+                    if let Ok(u) = collect_opencode_units_from_db(&db, home, id_prefix) {
+                        out.extend(u);
+                    }
+                }
+            }
+        }
+        CustomSourceFormat::Antigravity => {
+            if want("antigravity") {
+                let roots = if dir.join("antigravity").is_dir() || dir.join("antigravity-cli").is_dir()
+                {
+                    vec![dir.join("antigravity"), dir.join("antigravity-cli")]
+                } else {
+                    vec![dir.to_path_buf()]
+                };
+                if let Ok(u) = collect_antigravity_units_from_roots(&roots, home, id_prefix) {
+                    out.extend(u);
+                }
+            }
+        }
+        CustomSourceFormat::Markdown | CustomSourceFormat::Auto => {
+            if want("external") {
+                out.extend(collect_markdown_units_from_dir(
+                    dir,
+                    src_id,
+                    label,
+                    default_project,
+                ));
+            }
+        }
+        CustomSourceFormat::AgentHome => {
+            if want("claude") {
+                let c = dir.join(".claude");
+                if c.is_dir() {
+                    out.extend(collect_claude_units_from_dir(&c, id_prefix));
+                }
+            }
+            if want("codex") {
+                let cx = dir.join(".codex");
+                if cx.is_dir() {
+                    out.extend(collect_codex_units_from_dir(&cx, home, id_prefix));
+                }
+            }
+            if want("opencode") {
+                let db = dir.join(".local/share/opencode/opencode.db");
+                if db.is_file() {
+                    if let Ok(u) = collect_opencode_units_from_db(&db, home, id_prefix) {
+                        out.extend(u);
+                    }
+                }
+            }
+            if want("antigravity") {
+                let roots = [
+                    dir.join(".gemini/antigravity"),
+                    dir.join(".gemini/antigravity-cli"),
+                ];
+                if roots.iter().any(|r| r.is_dir()) {
+                    if let Ok(u) = collect_antigravity_units_from_roots(&roots, home, id_prefix) {
+                        out.extend(u);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn collect_units_for_custom_source(
+    src: &CustomSourceConfig,
+    home: &Path,
+    only_source: Option<&str>,
+) -> Vec<Unit> {
+    let dir = expand_user_path(&src.path, home);
+    let prefix = format!("ext/{}", src.id);
+    collect_units_from_external_dir(
+        &dir,
+        src.format,
+        &src.id,
+        &src.label,
+        &src.project,
+        home,
+        Some(&prefix),
+        only_source,
+    )
+}
+
+pub fn external_units(paths: &Paths) -> Vec<Unit> {
+    let mut units = Vec::new();
+    for src in load_storage_settings_lossy(paths).custom_sources {
+        if !src.enabled {
+            continue;
+        }
+        units.extend(collect_units_for_custom_source(
+            &src,
+            &paths.home,
+            Some("external"),
+        ));
+    }
+    units
+}
+
 pub fn collect_source_units(source: &str, paths: &Paths) -> Result<Vec<Unit>, AppError> {
     match source {
         "shared" => Ok(shared_units(paths)),
@@ -1707,6 +2314,7 @@ pub fn collect_source_units(source: &str, paths: &Paths) -> Result<Vec<Unit>, Ap
         "codex" => Ok(codex_units(paths)),
         "opencode" => opencode_units(paths),
         "antigravity" => antigravity_units(paths),
+        "external" => Ok(external_units(paths)),
         other => Err(AppError::Config(format!("未知のソースです: {other}"))),
     }
 }

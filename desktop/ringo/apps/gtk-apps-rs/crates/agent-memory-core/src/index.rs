@@ -274,9 +274,24 @@ pub fn load_config(paths: &Paths) -> Result<ExclusionConfig, AppError> {
     sorted_proj.sort();
     let mut sorted_src = sources_list.clone();
     sorted_src.sort();
+    let mut custom_summary: Vec<(&str, &str, &str, &str, &str)> = Vec::new();
+    let storage_settings = crate::storage::load_storage_settings_lossy(paths);
+    for cs in &storage_settings.custom_sources {
+        if cs.enabled {
+            custom_summary.push((
+                cs.id.as_str(),
+                cs.path.as_str(),
+                cs.format.as_str(),
+                cs.project.as_str(),
+                cs.label.as_str(),
+            ));
+        }
+    }
+    custom_summary.sort();
     let summary = serde_json::json!({
         "exclude_projects": sorted_proj,
         "exclude_sources": sorted_src,
+        "custom_sources": custom_summary,
     })
     .to_string();
     let mut hasher = Sha1::new();

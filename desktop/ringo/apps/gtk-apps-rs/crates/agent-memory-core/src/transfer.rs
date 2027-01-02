@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path};
 use std::sync::OnceLock;
 
@@ -18,7 +17,7 @@ use crate::notes::{
     atomic_write_text, file_stamp_now, normalize_name, one_line, reserve_file, stamp_now,
     stamped_file, MAX_BODY, MAX_DESCRIPTION, MAX_NAME_BYTES, MAX_NAME_CHARS, TYPES,
 };
-use crate::paths::{ensure_private_dir, AppError, Paths};
+use crate::paths::{ensure_private_dir, set_mode_if_supported, AppError, Paths};
 use crate::scrub::find_secrets;
 
 pub const EXPORT_FORMAT: &str = "agent-memory-export";
@@ -418,19 +417,36 @@ fn read_exported_note(path: &Path) -> Result<ExportedNote, AppError> {
     })
 }
 
-fn read_archive_files(dir: &Path, stem_filter: Option<&HashSet<String>>) -> Result<Vec<ExportedArchiveFile>, AppError> {
+fn read_archive_files(
+    dir: &Path,
+    stem_filter: Option<&HashSet<String>>,
+    project_prefix: Option<&str>,
+) -> Result<Vec<ExportedArchiveFile>, AppError> {
     let mut items = Vec::new();
     for path in list_md_files_sorted(dir) {
         let Some(filename) = path.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
             continue;
         };
         let stem = extract_archive_stem(&filename);
-        if let Some(allowed) = stem_filter {
-            if !allowed.contains(&stem) {
+        let raw = read_lossy(&path)?;
+        if stem_filter.is_some() || project_prefix.is_some() {
+            let stem_ok = stem_filter.is_some_and(|allowed| allowed.contains(&stem));
+            let keep = if stem_ok {
+                true
+            } else if let Some(prefix) = project_prefix {
+                let (meta, _) = parse_frontmatter(&raw);
+                let proj = meta
+                    .get_map("metadata")
+                    .and_then(|m| m.get_str("project"))
+                    .unwrap_or("");
+                project_matches_prefix(proj, prefix)
+            } else {
+                false
+            };
+            if !keep {
                 continue;
             }
         }
-        let raw = read_lossy(&path)?;
         let sha1 = full_sha1(&raw);
         items.push(ExportedArchiveFile {
             filename,
@@ -534,14 +550,20 @@ pub fn build_export_bundle(paths: &Paths, opts: &ExportOptions) -> Result<Export
         Vec::new()
     };
 
+    let archive_project_filter = if !has_name_filter {
+        normalized_prefix.as_deref()
+    } else {
+        None
+    };
+
     let history = if opts.include_history {
-        read_archive_files(&paths.history(), matched_stems.as_ref())?
+        read_archive_files(&paths.history(), matched_stems.as_ref(), archive_project_filter)?
     } else {
         Vec::new()
     };
 
     let trash = if opts.include_trash {
-        read_archive_files(&paths.trash(), matched_stems.as_ref())?
+        read_archive_files(&paths.trash(), matched_stems.as_ref(), archive_project_filter)?
     } else {
         Vec::new()
     };
@@ -1093,7 +1115,7 @@ fn import_notes_list(
                     if !dry_run {
                         let archived = stamped_file(&paths.history(), stem)?;
                         fs::copy(&target, &archived)?;
-                        fs::set_permissions(&archived, fs::Permissions::from_mode(0o600))?;
+                        set_mode_if_supported(&archived, 0o600)?;
                         atomic_write_text(&target, incoming, 0o600).map_err(|e| {
                             AppError::Note(format!(
                                 "共有ノートを上書きできません ({}): {e}",
@@ -1144,7 +1166,7 @@ fn backup_config_file(paths: &Paths) -> Result<(), AppError> {
     let stamp = file_stamp_now();
     let dst = reserve_file(&backup_dir, |suf| format!("config.json.{stamp}{suf}"))?;
     fs::copy(&cfg_path, &dst)?;
-    fs::set_permissions(&dst, fs::Permissions::from_mode(0o600))?;
+    set_mode_if_supported(&dst, 0o600)?;
     Ok(())
 }
 

@@ -44,7 +44,7 @@ agent-memory doctor
 
 ## 人が使うとき
 
-アプリ一覧の **「AI 共有記憶」**（または端末から `agent-memory-manager` / `agent-memory-gui`）を起動すると、共有ノート（`notes/`・`history/`・`trash/`・`backups/`・`config.json`）、検索索引（`index.sqlite`）、自動想起ログ（`recall.log`）、および Claude Code・Codex・OpenCode・Antigravity の各記憶を GUI で直接閲覧・編集・復元できます（本体は [agent-memory-manager](../desktop/ringo/apps/gtk-apps-rs/crates/agent-memory-manager/)、パッケージは [`pkgs/agent-memory-manager-rs.nix`](../pkgs/agent-memory-manager-rs.nix)）。また、サイドバーの「グラフビュー」（`Ctrl+G`）からは Obsidian 風の全体・ローカルグラフ（`[[wikilink]]`・ID 参照・訂正関係・TF-IDF 関連性・タイムラプス・バックリンク）で記憶のつながりを探索でき、専用の **「GitHub 連携」** 画面（`agent-memory-manager --github`）からはガイドに沿ってログイン・Private リポジトリ作成・自動同期（`Ctrl+Shift+B` で手動同期）・復元をボタン操作で設定できます。さらにツールバーまたは「除外設定・バックアップ」画面から共有記憶の JSON エクスポート／インポート（`Ctrl+Shift+E` / `Ctrl+Shift+I`）を行えます。
+アプリ一覧の **「AI 共有記憶」**（または端末から `agent-memory-manager` / `agent-memory-gui`）を起動すると、共有ノート（`notes/`・`history/`・`trash/`・`backups/`・`config.json`）、検索索引（`index.sqlite`）、自動想起ログ（`recall.log`）、および Claude Code・Codex・OpenCode・Antigravity・外部記憶ソース（`external:`）の各記憶を GUI で直接閲覧・編集・復元できます（本体は [agent-memory-manager](../desktop/ringo/apps/gtk-apps-rs/crates/agent-memory-manager/)、パッケージは [`pkgs/agent-memory-manager-rs.nix`](../pkgs/agent-memory-manager-rs.nix)）。また、サイドバーの「グラフビュー」（`Ctrl+G`）からは Obsidian 風の全体・ローカルグラフ（`[[wikilink]]`・ID 参照・訂正関係・TF-IDF 関連性・タイムラプス・バックリンク）で記憶のつながりを探索でき、専用の **「GitHub 連携」** 画面（`agent-memory-manager --github`）からはガイドに沿ってログイン・Private リポジトリ作成・自動同期（`Ctrl+Shift+B` で手動同期）・復元をボタン操作で設定できます。さらに **「保存先・読み込み」** 画面（`agent-memory-manager --storage`）やツールバーの **「AI 記憶を読み込む」** ボタンからは、既存 AI エージェント（ローカル 4 ツールや任意フォルダ／他 PC のバックアップ／旧 `notes/`）からの一括取り込み、読み取り専用の外部記憶ディレクトリ登録（`external:`）、および共有記憶ディレクトリの変更（移動・コピー・切り替え・既定へのリセット）を行えます。ツールバーまたは「除外設定・バックアップ」画面からは共有記憶の JSON エクスポート／インポート（`Ctrl+Shift+E` / `Ctrl+Shift+I`）も行えます。CLI では `agent-memory storage show|set-dir|reset-dir`、`agent-memory source add|list|enable|disable|remove`、`agent-memory import-agents` で同等の操作が可能です。
 
 CLI から使う場合:
 
@@ -93,13 +93,17 @@ agent-memory github disable                             # 自動バックアッ�
 
 ## データの置き場所
 
+保存先ディレクトリ（`data_dir`）を変更した場合も、SQLite の WAL 破損を防ぐため索引やログなどのキャッシュは常にローカル `~/.cache/agent-memory/` に保持されます。設定自体の優先順位は `AGENT_MEMORY_HOME` 環境変数 ＞ `~/.config/agent-memory/storage.json` ＞ 既定値 `~/.local/share/agent-memory` です。
+
 | 場所 | 中身 | 扱い |
 |---|---|---|
-| `~/.local/share/agent-memory/notes/` | 共有ノート | 唯一の原本。バックアップ対象 |
-| `~/.local/share/agent-memory/history/`・`trash/` | 上書き前の版・取り消したノート | 復元用 |
-| `~/.local/share/agent-memory/backups/` | install が書き換えた設定や編集前 Markdown の写し | 戻すとき用 |
-| `~/.local/share/agent-memory/config.json` | 除外設定 (任意) | 下の「共有の範囲」 |
-| `~/.local/share/agent-memory/github-backup.json` | GitHub 自動バックアップ設定 (任意・権限 0600) | トークン非保存・バックアップ対象外 |
+| `~/.local/share/agent-memory/notes/`（または変更先 `<data_dir>/notes/`） | 共有ノート | 唯一の原本。バックアップ対象 |
+| `<data_dir>/history/`・`trash/` | 上書き前の版・取り消したノート | 復元用 |
+| `<data_dir>/backups/` | install が書き換えた設定や編集前 Markdown の写し | 戻すとき用 |
+| `<data_dir>/config.json` | 除外設定 (任意) | 下の「共有の範囲」 |
+| `<data_dir>/github-backup.json` | GitHub 自動バックアップ設定 (任意・権限 0600) | トークン非保存・バックアップ対象外 |
+| `~/.config/agent-memory/storage.json` | 保存先ディレクトリ (`data_dir`)・外部記憶ソース設定 (`custom_sources`) | ローカル固定設定（同期・バックアップ対象外） |
+| `~/.config/agent-memory/github-watcher.enabled` | systemd 自動バックアップウォッチャー起動マーカー | `github-backup.json` に連動して自動作成・削除 |
 | `~/.cache/agent-memory/index.sqlite` | 索引 | 消してよい (次の検索で作り直す) |
 | `~/.cache/agent-memory/github-backup/repo/` | GitHub ミラー作業用リポジトリ | 消してもリモートから再取得可能 |
 | `~/.cache/agent-memory/state/recall.log` | 自動想起の記録 (時刻・エージェント・差し込んだ id と一致度だけ。発言の本文は残さない) | 精度の見直しに使う |

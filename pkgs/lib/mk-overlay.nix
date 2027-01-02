@@ -130,6 +130,10 @@ in
               ${../patches/opencode-desktop-apply-ja.py} \
               ${../patches/opencode-desktop-ja-fill.json}
           fi
+          if [ -f "apps/desktop/src/shell/appearance/custom_themes.rs" ]; then
+            ${prev.buildPackages.python3}/bin/python3 \
+              ${../patches/opencode-desktop-ringo-theme.py}
+          fi
         '';
         postInstall = (old.postInstall or "") + ''
           # Cargo 1.100+ では OUT_DIR が .../build/opencode-i18n/<hash>/out となるため、

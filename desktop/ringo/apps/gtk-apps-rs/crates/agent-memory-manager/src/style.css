@@ -60,6 +60,7 @@ window.memory-manager {
   --mm-dot-codex: #007aff;
   --mm-dot-opencode: #af52de;
   --mm-dot-antigravity: #32ade6;
+  --mm-dot-external: #00c7be;
 
   --mm-badge-bg: rgba(118, 118, 128, 0.12);
   --mm-badge-fg: rgba(0, 0, 0, 0.62);
@@ -73,6 +74,8 @@ window.memory-manager {
   --mm-badge-opencode-fg: #7d2fa8;
   --mm-badge-antigravity-bg: rgba(50, 173, 230, 0.15);
   --mm-badge-antigravity-fg: #006c99;
+  --mm-badge-external-bg: rgba(0, 199, 190, 0.15);
+  --mm-badge-external-fg: #006d68;
   --mm-badge-warn-bg: rgba(255, 204, 0, 0.22);
   --mm-badge-warn-fg: #8a5600;
 }
@@ -126,6 +129,7 @@ window.memory-manager {
     --mm-dot-codex: #0a84ff;
     --mm-dot-opencode: #bf5af2;
     --mm-dot-antigravity: #64d2ff;
+    --mm-dot-external: #63e6e2;
 
     --mm-badge-bg: rgba(118, 118, 128, 0.26);
     --mm-badge-fg: rgba(235, 235, 245, 0.72);
@@ -139,6 +143,8 @@ window.memory-manager {
     --mm-badge-opencode-fg: #da8fff;
     --mm-badge-antigravity-bg: rgba(100, 210, 255, 0.16);
     --mm-badge-antigravity-fg: #64d2ff;
+    --mm-badge-external-bg: rgba(99, 230, 226, 0.16);
+    --mm-badge-external-fg: #63e6e2;
     --mm-badge-warn-bg: rgba(255, 214, 10, 0.18);
     --mm-badge-warn-fg: #ffd60a;
   }
@@ -598,6 +604,7 @@ window.memory-manager list.mm-item-list > row:selected .mm-badge.claude,
 window.memory-manager list.mm-item-list > row:selected .mm-badge.codex,
 window.memory-manager list.mm-item-list > row:selected .mm-badge.opencode,
 window.memory-manager list.mm-item-list > row:selected .mm-badge.antigravity,
+window.memory-manager list.mm-item-list > row:selected .mm-badge.external,
 window.memory-manager list.mm-item-list > row:selected .mm-badge.warn {
   background-color: color-mix(in srgb, var(--mm-selection-fg) 18%, transparent);
   color: var(--mm-selection-fg);
@@ -703,6 +710,11 @@ window.memory-manager .mm-badge.antigravity {
   color: var(--mm-badge-antigravity-fg);
 }
 
+window.memory-manager .mm-badge.external {
+  background-color: var(--mm-badge-external-bg);
+  color: var(--mm-badge-external-fg);
+}
+
 window.memory-manager .mm-badge.warn {
   background-color: var(--mm-badge-warn-bg);
   color: var(--mm-badge-warn-fg);
@@ -720,6 +732,7 @@ window.memory-manager .mm-dot.claude { background-color: var(--mm-dot-claude); }
 window.memory-manager .mm-dot.codex { background-color: var(--mm-dot-codex); }
 window.memory-manager .mm-dot.opencode { background-color: var(--mm-dot-opencode); }
 window.memory-manager .mm-dot.antigravity { background-color: var(--mm-dot-antigravity); }
+window.memory-manager .mm-dot.external { background-color: var(--mm-dot-external); }
 
 /* ------------------------------------------------------------------
  * エディタ・入力欄・ドロップダウン

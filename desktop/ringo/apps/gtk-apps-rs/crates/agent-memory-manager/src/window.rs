@@ -1,8 +1,8 @@
 //! `agent-memory-manager` の GTK4 / libadwaita ウィンドウ実装 (macOS Tahoe / Liquid Glass)。
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
@@ -14,6 +14,10 @@ use app_common::{
 use common_glass as glass;
 
 use crate::adapters::SOURCE_ORDER;
+use crate::agent_import::{
+    AgentImportCandidate, AgentImportOptions, AgentImportScan, CandidateConflictStatus,
+    ImportSecretPolicy,
+};
 use crate::github::{
     GitHubBackupConfig, GitHubEnvInfo, GitHubRepoItem, RestoreOptions, ToolSecretPolicy,
     WatcherServiceState,
@@ -26,6 +30,8 @@ use crate::github_page::{
 use crate::graph_view::{build_graph_page, GraphWidgets};
 use crate::index::Hit;
 use crate::notes::TYPES as NOTE_TYPES;
+use crate::storage::{CustomSourceFormat, StorageMigrationMode};
+use crate::storage_page::{build_storage_page, StoragePageWidgets};
 use crate::store::{
     format_bytes, format_timestamp, kind_label, source_label, AgyMdItem, BackupItem,
     ClaudeFileItem, CodexFileItem, DocDetail, HistoryItem, MemoryStore, OverviewStats,
@@ -67,6 +73,7 @@ const SECTIONS: &[(&str, &[(&str, &str, &str)])] = &[
         "システム",
         &[
             ("github", "emblem-synchronizing-symbolic", "GitHub 連携"),
+            ("storage", "folder-symbolic", "保存先・読み込み"),
             ("config", "preferences-system-symbolic", "除外設定・バックアップ"),
             ("index", "drive-harddisk-symbolic", "索引・自動想起ログ"),
         ],
@@ -75,7 +82,7 @@ const SECTIONS: &[(&str, &[(&str, &str, &str)])] = &[
 
 fn page_meta(page_id: &str) -> (&'static str, &'static str) {
     match page_id {
-        "search" => ("横断検索", "4 つの AI と共有ノートを検索"),
+        "search" => ("横断検索", "4 つの AI と共有ノート・外部記憶を検索"),
         "graph" => ("グラフビュー", "記憶のつながりをインタラクティブに探索"),
         "shared" => ("共有ノート", "notes/*.md — 上書き時は history/ に自動退避"),
         "history" => ("変更履歴", "history/ — 過去版の差分確認・復元"),
@@ -85,6 +92,10 @@ fn page_meta(page_id: &str) -> (&'static str, &'static str) {
         "opencode" => ("OpenCode", "opencode.db（閲覧専用）"),
         "antigravity" => ("Antigravity", "conversation_summaries.db / brain / knowledge"),
         "github" => ("GitHub 連携", "手順に沿ってボタン操作だけで記憶を自動バックアップ"),
+        "storage" => (
+            "保存先・読み込み",
+            "保存ディレクトリの変更・AI 記憶の一括取込・外部フォルダ登録",
+        ),
         "config" => ("除外設定・バックアップ", "config.json・エクスポート/インポート・backups/"),
         "index" => ("索引・自動想起ログ", "index.sqlite・接続診断・recall.log"),
         _ => ("AI 共有記憶", "Claude Code・Codex・OpenCode・Antigravity"),
@@ -173,6 +184,7 @@ struct SearchWidgets {
 
 struct SharedWidgets {
     filter_entry: gtk::SearchEntry,
+    import_btn: gtk::Button,
     new_btn: gtk::Button,
     save_btn: gtk::Button,
     listbox: gtk::ListBox,
@@ -294,9 +306,13 @@ struct ConfigWidgets {
     gh_link_badge: gtk::Label,
     gh_link_summary: gtk::Label,
     gh_open_page_btn: gtk::Button,
+    storage_link_badge: gtk::Label,
+    storage_link_summary: gtk::Label,
+    storage_open_page_btn: gtk::Button,
     export_summary_label: gtk::Label,
     export_btn: gtk::Button,
     import_btn: gtk::Button,
+    backups_path_label: gtk::Label,
     backup_listbox: gtk::ListBox,
     backup_title: gtk::Label,
     backup_meta: gtk::Label,
@@ -356,6 +372,7 @@ struct AppState {
     opencode: OpenCodeWidgets,
     agy: AgyWidgets,
     github: GitHubPageWidgets,
+    storage: StoragePageWidgets,
     config: ConfigWidgets,
     index: IndexWidgets,
 }
@@ -498,6 +515,7 @@ impl AppState {
             "opencode" => self.load_opencode_sessions(),
             "antigravity" => self.load_antigravity_view(),
             "github" => self.activate_github_page(),
+            "storage" => self.load_storage_page(),
             "config" => self.load_config_and_backups(),
             "index" => self.load_index_and_recall(),
             _ => {}
@@ -676,6 +694,7 @@ impl AppState {
             Some("codex"),
             Some("opencode"),
             Some("antigravity"),
+            Some("external"),
         ];
         let kind_codes = [
             None,
@@ -860,9 +879,10 @@ impl AppState {
         self.shared.agent_entry.set_text("user");
         self.shared.corrects_entry.set_text(corrects_id);
         set_textview_text(&self.shared.body_tv, suggested_body);
-        self.shared.meta_label.set_text(
-            "新規作成モード — 保存すると ~/.local/share/agent-memory/notes/ に書き込まれます。",
-        );
+        self.shared.meta_label.set_text(&format!(
+            "新規作成モード — 保存すると {} に書き込まれます。",
+            self.store.paths().notes().display()
+        ));
         self.shared.graph_btn.set_sensitive(false);
         self.shared.forget_btn.set_sensitive(false);
         self.shared.view_hist_btn.set_sensitive(false);
@@ -1466,6 +1486,25 @@ impl AppState {
         set_textview_text(&self.config.projects_tv, &cfg.exclude_projects.join("\n"));
         self.load_github_backup_ui();
 
+        let sinfo = self.store.get_storage_info();
+        for cls in ["shared", "warn"] {
+            self.config.storage_link_badge.remove_css_class(cls);
+        }
+        if sinfo.is_custom {
+            self.config.storage_link_badge.set_text("カスタム保存先");
+            self.config.storage_link_badge.add_css_class("shared");
+        } else {
+            self.config.storage_link_badge.set_text("既定");
+        }
+        self.config.storage_link_summary.set_text(&format!(
+            "保存先: {}  ·  外部記憶フォルダ {} 件",
+            sinfo.current_data_dir, sinfo.custom_sources_count
+        ));
+        self.config.backups_path_label.set_text(&format!(
+            "所在地: {}（install が書き換えた各ツールの設定や Markdown 編集前の写し）",
+            self.store.paths().backups().display()
+        ));
+
         let exp_counts = self.store.get_export_counts();
         let cfg_text = if exp_counts.config_exists {
             "あり"
@@ -2007,7 +2046,13 @@ impl AppState {
         let st = self.store.get_github_status();
         let env_ref = self.last_gh_env.borrow();
         let watcher = self.last_gh_watcher.get();
-        let config_exists = self.store.paths.github_config().is_file();
+        let cur_paths = self.store.paths();
+        let config_exists = cur_paths.github_config().is_file();
+        self.github.paths_caption_label.set_text(&format!(
+            "設定ファイル: {}  ·  ミラー作業領域: {}",
+            cur_paths.github_config().display(),
+            cur_paths.github_mirror_dir().display(),
+        ));
 
         let summary = compute_guide_summary(
             config_exists,
@@ -2218,7 +2263,7 @@ impl AppState {
         } else {
             self.github
                 .unlink_btn
-                .set_sensitive(self.store.paths.github_config().is_file());
+                .set_sensitive(self.store.paths().github_config().is_file());
         }
     }
 
@@ -2905,6 +2950,1017 @@ impl AppState {
         });
         dlg.present(Some(&self.window));
     }
+
+    // ---- Storage & Agent Import Page ----
+    fn load_storage_page(self: &Rc<Self>) {
+        let info = self.store.get_storage_info();
+        self.storage
+            .current_dir_label
+            .set_text(&info.current_data_dir);
+        for cls in ["shared", "warn"] {
+            self.storage.status_badge.remove_css_class(cls);
+        }
+        if info.overridden_by_env {
+            self.storage.status_badge.set_text("環境変数で上書き");
+            self.storage.status_badge.add_css_class("warn");
+        } else if info.is_custom {
+            self.storage.status_badge.set_text("カスタム保存先");
+            self.storage.status_badge.add_css_class("shared");
+        } else {
+            self.storage.status_badge.set_text("既定");
+        }
+        self.storage.env_override_label.set_visible(info.overridden_by_env);
+        self.storage.reset_dir_btn.set_sensitive(info.is_custom);
+        self.storage.counts_label.set_text(&format!(
+            "共有ノート {} 件 · 変更履歴 {} 件 · ゴミ箱 {} 件 · バックアップ {} 件",
+            info.counts.notes, info.counts.history, info.counts.trash, info.counts.backups
+        ));
+        self.storage.cache_caption_label.set_text(&format!(
+            "検索索引 (index.sqlite) と自動想起ログは SQLite WAL 破損を防ぐためローカルキャッシュ ({}) に保持されます。",
+            info.cache_dir
+        ));
+        self.storage.config_caption_label.set_text(&format!(
+            "保存先設定ファイル ({}) は Claude Code・Codex・OpenCode・Antigravity・ウィジェットへ共通反映されます。",
+            info.storage_config_path
+        ));
+
+        if let Ok(stats) = self.store.get_overview_stats(false) {
+            let claude_n = stats.by_source.get("claude").copied().unwrap_or(0);
+            let codex_n = stats.by_source.get("codex").copied().unwrap_or(0);
+            let oc_n = stats.by_source.get("opencode").copied().unwrap_or(0);
+            let agy_n = stats.by_source.get("antigravity").copied().unwrap_or(0);
+            let ext_n = stats.by_source.get("external").copied().unwrap_or(0);
+            self.storage.import_summary_label.set_text(&format!(
+                "現在索引されている記憶: Claude {claude_n} / Codex {codex_n} / OpenCode {oc_n} / Antigravity {agy_n} / 外部 {ext_n} 件。選択した項目を共有ノートへ取り込めます。"
+            ));
+        }
+
+        clear_box(&self.storage.custom_sources_box);
+        let customs = self.store.list_custom_sources();
+        if customs.is_empty() {
+            let row = make_box(false, 10, "mm-settings-row");
+            let left = make_box(true, 2, "");
+            left.set_hexpand(true);
+            left.append(&make_label(
+                "登録済みの外部・カスタム記憶ディレクトリはありません",
+                "mm-settings-row-title",
+                false,
+                false,
+                true,
+            ));
+            left.append(&make_label(
+                "「ディレクトリを追加…」から他 PC のエージェントバックアップやプロジェクトの Markdown / ルールフォルダを追加できます。",
+                "mm-muted",
+                true,
+                false,
+                false,
+            ));
+            row.append(&left);
+            self.storage.custom_sources_box.append(&row);
+            return;
+        }
+
+        for item in customs {
+            let row = make_box(false, 10, "mm-settings-row");
+            let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            dot.add_css_class("mm-dot");
+            dot.add_css_class(&item.effective_source);
+            dot.set_valign(gtk::Align::Center);
+            row.append(&dot);
+
+            let left = make_box(true, 3, "");
+            left.set_hexpand(true);
+            left.set_valign(gtk::Align::Center);
+
+            let top = make_box(false, 6, "");
+            top.append(&make_label(
+                &item.config.label,
+                "mm-settings-row-title",
+                false,
+                false,
+                true,
+            ));
+            top.append(&make_label(
+                item.config.format.label_ja(),
+                "mm-badge",
+                false,
+                false,
+                false,
+            ));
+            if item.exists {
+                top.append(&make_label(
+                    &item.detected_summary,
+                    &format!("mm-badge {}", item.effective_source),
+                    false,
+                    false,
+                    true,
+                ));
+            } else {
+                top.append(&make_label(
+                    "ディレクトリ不在",
+                    "mm-badge warn",
+                    false,
+                    false,
+                    false,
+                ));
+            }
+            left.append(&top);
+
+            let path_line = if item.config.project.is_empty() {
+                item.config.path.clone()
+            } else {
+                format!("{}  (project: {})", item.config.path, item.config.project)
+            };
+            left.append(&make_label(&path_line, "mm-muted mm-mono", true, true, false));
+            row.append(&left);
+
+            let sw = gtk::Switch::builder()
+                .active(item.config.enabled)
+                .valign(gtk::Align::Center)
+                .tooltip_text("検索索引への読み込みを有効/無効にする")
+                .build();
+            {
+                let s = self.clone();
+                let sid = item.config.id.clone();
+                let lbl = item.config.label.clone();
+                sw.connect_state_set(move |_, active| {
+                    match s.store.set_custom_source_enabled(&sid, active) {
+                        Ok(_) => {
+                            s.graph.dirty.set(true);
+                            s.toast(&format!(
+                                "「{lbl}」を{}しました",
+                                if active { "有効化" } else { "無効化" }
+                            ));
+                            if let Ok(stats) = s.store.get_overview_stats(false) {
+                                s.update_sidebar_counts(&stats);
+                            }
+                        }
+                        Err(e) => s.show_error("更新エラー", &e.to_string()),
+                    }
+                    glib::Propagation::Proceed
+                });
+            }
+            row.append(&sw);
+
+            let imp_btn = gtk::Button::with_label("取込…");
+            imp_btn.set_tooltip_text(Some("このディレクトリの記憶を共有ノートへ取り込む"));
+            imp_btn.add_css_class("mm-action");
+            imp_btn.set_valign(gtk::Align::Center);
+            imp_btn.set_sensitive(item.exists);
+            {
+                let s = self.clone();
+                let p = PathBuf::from(&item.config.path);
+                imp_btn.connect_clicked(move |_| {
+                    s.open_agent_import_dialog(Some(p.clone()));
+                });
+            }
+            row.append(&imp_btn);
+
+            let del_btn = gtk::Button::with_label("削除");
+            del_btn.set_tooltip_text(Some("このディレクトリの登録を解除（元ファイルは削除しません）"));
+            del_btn.add_css_class("mm-danger");
+            del_btn.set_valign(gtk::Align::Center);
+            {
+                let s = self.clone();
+                let sid = item.config.id.clone();
+                let lbl = item.config.label.clone();
+                del_btn.connect_clicked(move |_| {
+                    let dlg = adw::AlertDialog::new(
+                        Some(&format!("「{lbl}」の登録を解除しますか？")),
+                        Some("索引から除外されます。フォルダ内の元ファイル自体は削除されません。"),
+                    );
+                    dlg.add_response("cancel", "キャンセル");
+                    dlg.add_response("remove", "登録を解除");
+                    dlg.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+                    dlg.set_default_response(Some("cancel"));
+                    let s2 = s.clone();
+                    let sid2 = sid.clone();
+                    let lbl2 = lbl.clone();
+                    dlg.connect_response(None, move |_, resp| {
+                        if resp != "remove" {
+                            return;
+                        }
+                        match s2.store.remove_custom_source(&sid2) {
+                            Ok(_) => {
+                                s2.toast(&format!("「{lbl2}」の登録を解除しました"));
+                                s2.graph.dirty.set(true);
+                                s2.load_storage_page();
+                                if let Ok(stats) = s2.store.get_overview_stats(false) {
+                                    s2.update_sidebar_counts(&stats);
+                                }
+                            }
+                            Err(e) => s2.show_error("削除エラー", &e.to_string()),
+                        }
+                    });
+                    dlg.present(Some(&s.window));
+                });
+            }
+            row.append(&del_btn);
+
+            self.storage.custom_sources_box.append(&row);
+        }
+    }
+
+    fn open_change_data_dir_dialog(self: &Rc<Self>) {
+        let chooser = gtk::FileDialog::builder()
+            .title("新しい共有記憶の保存先ディレクトリを選択")
+            .build();
+        let cur_dir = self.store.paths().data;
+        if cur_dir.is_dir() {
+            chooser.set_initial_folder(Some(&gtk::gio::File::for_path(&cur_dir)));
+        }
+        let s = self.clone();
+        chooser.select_folder(
+            Some(&self.window),
+            None::<&gtk::gio::Cancellable>,
+            move |res| {
+                let Ok(file) = res else { return };
+                let Some(target) = file.path() else {
+                    s.show_error("選択エラー", "ローカルのディレクトリを選択してください。");
+                    return;
+                };
+                let insp = match s.store.inspect_target_data_dir(&target) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        s.show_error("保存先エラー", &e.to_string());
+                        return;
+                    }
+                };
+                let body = format!(
+                    "現在: {}\n変更先: {}\n\n\
+                     現在のデータ: ノート {} / 履歴 {} / ゴミ箱 {} / バックアップ {}\n\
+                     変更先既存:   ノート {} / 履歴 {} / ゴミ箱 {} / バックアップ {}{}",
+                    insp.source_dir,
+                    insp.target_dir,
+                    insp.source_counts.notes,
+                    insp.source_counts.history,
+                    insp.source_counts.trash,
+                    insp.source_counts.backups,
+                    insp.target_counts.notes,
+                    insp.target_counts.history,
+                    insp.target_counts.trash,
+                    insp.target_counts.backups,
+                    if insp.conflicting_files > 0 {
+                        format!("\n\n※ 同名で内容の異なるファイルが {} 件あります。", insp.conflicting_files)
+                    } else {
+                        String::new()
+                    }
+                );
+                let dlg = adw::AlertDialog::new(
+                    Some("共有記憶の保存先ディレクトリを変更しますか？"),
+                    Some(&body),
+                );
+                let bx = make_box(true, 8, "");
+                bx.append(&make_field_label_left("データの移行方法:"));
+                let mode_dd = gtk::DropDown::from_strings(&[
+                    "移動する（元フォルダから変更先へ移動・推奨）",
+                    "コピーする（元フォルダにも複製を残す）",
+                    "切替のみ（ファイル移行せず変更先の既存データを使用）",
+                ]);
+                mode_dd.add_css_class("mm-filter-dd");
+                mode_dd.set_selected(match insp.recommended_mode {
+                    StorageMigrationMode::Move => 0,
+                    StorageMigrationMode::Copy => 1,
+                    StorageMigrationMode::SwitchOnly => 2,
+                });
+                bx.append(&mode_dd);
+
+                let overwrite_chk = gtk::CheckButton::with_label(
+                    "変更先にある同名ファイルを現在の内容で上書きする",
+                );
+                overwrite_chk.set_active(false);
+                overwrite_chk.set_visible(insp.conflicting_files > 0);
+                bx.append(&overwrite_chk);
+
+                dlg.set_extra_child(Some(&bx));
+                dlg.add_response("cancel", "キャンセル");
+                dlg.add_response("apply", "変更を実行");
+                dlg.set_response_appearance("apply", adw::ResponseAppearance::Suggested);
+                dlg.set_default_response(Some("apply"));
+
+                let s2 = s.clone();
+                let target2 = target.clone();
+                dlg.connect_response(None, move |_, resp| {
+                    if resp != "apply" {
+                        return;
+                    }
+                    let mode = match mode_dd.selected() {
+                        1 => StorageMigrationMode::Copy,
+                        2 => StorageMigrationMode::SwitchOnly,
+                        _ => StorageMigrationMode::Move,
+                    };
+                    let overwrite = overwrite_chk.is_visible() && overwrite_chk.is_active();
+                    s2.run_change_data_dir_async(Some(target2.clone()), mode, overwrite);
+                });
+                dlg.present(Some(&s.window));
+            },
+        );
+    }
+
+    fn open_reset_data_dir_dialog(self: &Rc<Self>) {
+        let info = self.store.get_storage_info();
+        if !info.is_custom {
+            self.toast("すでに既定のディレクトリを使用しています");
+            return;
+        }
+        let body = format!(
+            "現在: {}\n既定: {}\n\n共有記憶の保存先を既定のディレクトリに戻します。",
+            info.current_data_dir, info.default_data_dir
+        );
+        let dlg = adw::AlertDialog::new(Some("保存先を既定ディレクトリに戻しますか？"), Some(&body));
+        let bx = make_box(true, 8, "");
+        bx.append(&make_field_label_left("データの移行方法:"));
+        let mode_dd = gtk::DropDown::from_strings(&[
+            "移動する（現在のフォルダから既定へ移動）",
+            "コピーする（現在のフォルダにも残す）",
+            "切替のみ（ファイルは移動せず設定だけ戻す）",
+        ]);
+        mode_dd.add_css_class("mm-filter-dd");
+        bx.append(&mode_dd);
+        let overwrite_chk = gtk::CheckButton::with_label("既定側の同名ファイルを上書きする");
+        bx.append(&overwrite_chk);
+        dlg.set_extra_child(Some(&bx));
+
+        dlg.add_response("cancel", "キャンセル");
+        dlg.add_response("reset", "既定に戻す");
+        dlg.set_response_appearance("reset", adw::ResponseAppearance::Suggested);
+        dlg.set_default_response(Some("reset"));
+
+        let s = self.clone();
+        dlg.connect_response(None, move |_, resp| {
+            if resp != "reset" {
+                return;
+            }
+            let mode = match mode_dd.selected() {
+                1 => StorageMigrationMode::Copy,
+                2 => StorageMigrationMode::SwitchOnly,
+                _ => StorageMigrationMode::Move,
+            };
+            s.run_change_data_dir_async(None, mode, overwrite_chk.is_active());
+        });
+        dlg.present(Some(&self.window));
+    }
+
+    fn run_change_data_dir_async(
+        self: &Rc<Self>,
+        target: Option<PathBuf>,
+        mode: StorageMigrationMode,
+        overwrite_existing: bool,
+    ) {
+        self.storage.change_dir_btn.set_sensitive(false);
+        self.storage.reset_dir_btn.set_sensitive(false);
+        self.toast("保存先ディレクトリの変更と索引の再構築を実行しています…");
+
+        let store = self.store.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = store.change_data_dir(target.as_deref(), mode, overwrite_existing);
+            let _ = tx.send(res);
+        });
+
+        let s = self.clone();
+        glib::timeout_add_local(Duration::from_millis(40), move || match rx.try_recv() {
+            Ok(res) => {
+                s.storage.change_dir_btn.set_sensitive(true);
+                match res {
+                    Ok(rep) => {
+                        s.graph.dirty.set(true);
+                        s.load_storage_page();
+                        s.load_config_and_backups();
+                        s.load_shared_notes();
+                        if let Ok(stats) = s.store.get_overview_stats(false) {
+                            s.update_sidebar_counts(&stats);
+                        }
+                        s.toast(&format!(
+                            "保存先を変更しました: {}（移行 {} 件・スキップ {} 件）",
+                            rep.new_data_dir, rep.migrated_files, rep.skipped_existing
+                        ));
+                    }
+                    Err(e) => {
+                        s.load_storage_page();
+                        s.show_error("保存先変更エラー", &e.to_string());
+                    }
+                }
+                glib::ControlFlow::Break
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                s.storage.change_dir_btn.set_sensitive(true);
+                s.load_storage_page();
+                glib::ControlFlow::Break
+            }
+        });
+    }
+
+    fn open_agent_import_dialog(self: &Rc<Self>, dir_opt: Option<PathBuf>) {
+        self.storage.import_local_btn.set_sensitive(false);
+        self.storage.import_dir_btn.set_sensitive(false);
+        self.toast("AI 記憶をスキャンしています…");
+
+        let store = self.store.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = match dir_opt {
+                Some(ref dir) => store.scan_directory_agent_memories(dir, CustomSourceFormat::Auto),
+                None => store.scan_local_agent_memories(),
+            };
+            let _ = tx.send(res);
+        });
+
+        let s = self.clone();
+        glib::timeout_add_local(Duration::from_millis(40), move || match rx.try_recv() {
+            Ok(res) => {
+                s.storage.import_local_btn.set_sensitive(true);
+                s.storage.import_dir_btn.set_sensitive(true);
+                match res {
+                    Ok(scan) if scan.candidates.is_empty() => {
+                        s.toast(&format!(
+                            "取り込み可能な記憶が見つかりませんでした（{}）",
+                            scan.origin_label
+                        ));
+                    }
+                    Ok(scan) => s.present_agent_import_dialog(Rc::new(scan)),
+                    Err(e) => s.show_error("スキャンエラー", &e.to_string()),
+                }
+                glib::ControlFlow::Break
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                s.storage.import_local_btn.set_sensitive(true);
+                s.storage.import_dir_btn.set_sensitive(true);
+                glib::ControlFlow::Break
+            }
+        });
+    }
+
+    fn present_agent_import_dialog(self: &Rc<Self>, scan: Rc<AgentImportScan>) {
+        let mut default_kinds = HashSet::new();
+        if scan.is_shared_archive {
+            default_kinds.insert("note".to_string());
+        } else {
+            default_kinds.insert("memory".to_string());
+            default_kinds.insert("summary".to_string());
+            if scan
+                .candidates
+                .iter()
+                .all(|c| c.kind == "session")
+            {
+                default_kinds.insert("session".to_string());
+            }
+        }
+
+        let selected_ids: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(
+            scan.candidates
+                .iter()
+                .filter(|c| default_kinds.contains(&c.kind))
+                .map(|c| c.doc_id.clone())
+                .collect(),
+        ));
+
+        let new_cnt = scan
+            .candidates
+            .iter()
+            .filter(|c| c.existing_status == CandidateConflictStatus::New)
+            .count();
+        let conf_cnt = scan
+            .candidates
+            .iter()
+            .filter(|c| c.existing_status == CandidateConflictStatus::Conflict)
+            .count();
+        let same_cnt = scan
+            .candidates
+            .iter()
+            .filter(|c| c.existing_status == CandidateConflictStatus::Unchanged)
+            .count();
+
+        let body = format!(
+            "スキャン元: {}\n検出合計 {} 件（新規 {new_cnt} / 競合 {conf_cnt} / 同一 {same_cnt}）",
+            scan.origin_label,
+            scan.candidates.len()
+        );
+        let dlg = adw::AlertDialog::new(Some("AI 記憶を共有ノートへ取り込み"), Some(&body));
+        let bx = make_box(true, 8, "");
+        bx.set_size_request(560, -1);
+
+        // ソース絞り込みチェック
+        bx.append(&make_field_label_left("取り込み対象のソース:"));
+        let src_flow = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .max_children_per_line(4)
+            .column_spacing(8)
+            .row_spacing(4)
+            .build();
+        let mut src_checks: Vec<(String, gtk::CheckButton)> = Vec::new();
+        for (src, cnt) in &scan.by_source {
+            let chk = gtk::CheckButton::with_label(&format!("{} ({cnt})", source_label(src)));
+            chk.set_active(true);
+            src_flow.insert(&chk, -1);
+            src_checks.push((src.clone(), chk));
+        }
+        bx.append(&src_flow);
+
+        // 種別チェック
+        bx.append(&make_field_label_left("取り込み対象の種別:"));
+        let kind_flow = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .max_children_per_line(4)
+            .column_spacing(8)
+            .row_spacing(4)
+            .build();
+        let mut kind_checks: Vec<(String, gtk::CheckButton)> = Vec::new();
+        for (k, lbl) in [
+            ("memory", "記憶・手引き"),
+            ("summary", "会話の要約"),
+            ("session", "会話記録"),
+            ("note", "共有ノート"),
+        ] {
+            let cnt = scan.by_kind.get(k).copied().unwrap_or(0);
+            if cnt == 0 {
+                continue;
+            }
+            let chk = gtk::CheckButton::with_label(&format!("{lbl} ({cnt})"));
+            chk.set_active(default_kinds.contains(k));
+            kind_flow.insert(&chk, -1);
+            kind_checks.push((k.to_string(), chk));
+        }
+        bx.append(&kind_flow);
+
+        // キーワード・一括選択バー
+        let filter_row = make_box(false, 6, "");
+        let filter_entry = gtk::SearchEntry::new();
+        filter_entry.set_placeholder_text(Some("タイトル・ID で絞り込み…"));
+        filter_entry.set_hexpand(true);
+        filter_entry.add_css_class("mm-search-entry");
+        filter_row.append(&filter_entry);
+
+        let sel_all_btn = gtk::Button::with_label("全選択");
+        sel_all_btn.add_css_class("mm-action");
+        filter_row.append(&sel_all_btn);
+
+        let sel_none_btn = gtk::Button::with_label("解除");
+        sel_none_btn.add_css_class("mm-action");
+        filter_row.append(&sel_none_btn);
+        bx.append(&filter_row);
+
+        let count_lbl = make_label("", "mm-muted", false, false, true);
+        count_lbl.set_xalign(0.0);
+        bx.append(&count_lbl);
+
+        // 候補プレビュー一覧
+        let sc = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .min_content_height(200)
+            .max_content_height(250)
+            .build();
+        let lb = gtk::ListBox::new();
+        lb.set_selection_mode(gtk::SelectionMode::None);
+        lb.add_css_class("mm-gh-repo-list");
+        sc.set_child(Some(&lb));
+        bx.append(&sc);
+
+        let src_checks_rc = Rc::new(src_checks);
+        let kind_checks_rc = Rc::new(kind_checks);
+
+        let matching_indices = {
+            let scan_c = scan.clone();
+            let src_c = src_checks_rc.clone();
+            let kind_c = kind_checks_rc.clone();
+            let fe_c = filter_entry.clone();
+            Rc::new(move || -> Vec<usize> {
+                let active_srcs: HashSet<String> = src_c
+                    .iter()
+                    .filter(|(_, c)| c.is_active())
+                    .map(|(s, _)| s.clone())
+                    .collect();
+                let active_kinds: HashSet<String> = kind_c
+                    .iter()
+                    .filter(|(_, c)| c.is_active())
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                let q = fe_c.text().trim().to_lowercase();
+                scan_c
+                    .candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, cand)| {
+                        active_srcs.contains(&cand.source)
+                            && active_kinds.contains(&cand.kind)
+                            && (q.is_empty()
+                                || cand.title.to_lowercase().contains(&q)
+                                || cand.doc_id.to_lowercase().contains(&q)
+                                || cand.suggested_stem.to_lowercase().contains(&q))
+                    })
+                    .map(|(i, _)| i)
+                    .collect()
+            })
+        };
+
+        let populate_list: Rc<dyn Fn()> = {
+            let scan_c = scan.clone();
+            let lb_c = lb.clone();
+            let sel_c = selected_ids.clone();
+            let count_c = count_lbl.clone();
+            let match_fn = matching_indices.clone();
+            Rc::new(move || {
+                clear_listbox(&lb_c);
+                let indices = match_fn();
+                let selected_visible = {
+                    let sset = sel_c.borrow();
+                    indices
+                        .iter()
+                        .filter(|&&i| sset.contains(&scan_c.candidates[i].doc_id))
+                        .count()
+                };
+                count_c.set_text(&format!(
+                    "表示中 {} 件中 {} 件を選択中（合計選択: {} 件）",
+                    indices.len(),
+                    selected_visible,
+                    sel_c.borrow().len()
+                ));
+
+                if indices.is_empty() {
+                    append_empty_row(&lb_c, "条件に一致する記憶はありません。");
+                    return;
+                }
+                const PREVIEW_CAP: usize = 150;
+                for &idx in indices.iter().take(PREVIEW_CAP) {
+                    let cand: &AgentImportCandidate = &scan_c.candidates[idx];
+                    let row = gtk::ListBoxRow::new();
+                    row.add_css_class("mm-gh-repo-row");
+                    let rbox = make_box(false, 8, "");
+                    let chk = gtk::CheckButton::new();
+                    chk.set_active(sel_c.borrow().contains(&cand.doc_id));
+                    chk.set_valign(gtk::Align::Center);
+                    {
+                        let sel_mut = sel_c.clone();
+                        let did = cand.doc_id.clone();
+                        let cnt_l = count_c.clone();
+                        let total_vis = indices.len();
+                        let scan_inner = scan_c.clone();
+                        let idx_copy = indices.clone();
+                        chk.connect_toggled(move |btn| {
+                            {
+                                let mut set = sel_mut.borrow_mut();
+                                if btn.is_active() {
+                                    set.insert(did.clone());
+                                } else {
+                                    set.remove(&did);
+                                }
+                            }
+                            let vis_sel = {
+                                let set = sel_mut.borrow();
+                                idx_copy
+                                    .iter()
+                                    .filter(|&&i| set.contains(&scan_inner.candidates[i].doc_id))
+                                    .count()
+                            };
+                            cnt_l.set_text(&format!(
+                                "表示中 {} 件中 {} 件を選択中（合計選択: {} 件）",
+                                total_vis,
+                                vis_sel,
+                                sel_mut.borrow().len()
+                            ));
+                        });
+                    }
+                    rbox.append(&chk);
+
+                    let info_box = make_box(true, 2, "");
+                    info_box.set_hexpand(true);
+                    let title_lbl = make_label(&cand.title, "mm-row-title", false, false, true);
+                    info_box.append(&title_lbl);
+
+                    let meta = make_box(false, 5, "");
+                    meta.append(&make_label(
+                        source_label(&cand.source),
+                        &format!("mm-badge {}", cand.source),
+                        false,
+                        false,
+                        false,
+                    ));
+                    meta.append(&make_label(
+                        kind_label(&cand.kind),
+                        "mm-badge",
+                        false,
+                        false,
+                        false,
+                    ));
+                    let (st_txt, st_cls) = match cand.existing_status {
+                        CandidateConflictStatus::New => ("新規", "mm-badge shared"),
+                        CandidateConflictStatus::Unchanged => ("同一", "mm-badge"),
+                        CandidateConflictStatus::Conflict => ("競合", "mm-badge warn"),
+                    };
+                    meta.append(&make_label(st_txt, st_cls, false, false, false));
+                    if cand.has_secrets {
+                        meta.append(&make_label("秘密情報→伏せ字", "mm-badge warn", false, false, false));
+                    }
+                    let stem_lbl = make_label(
+                        &format!("notes/{}.md", cand.suggested_stem),
+                        "mm-muted mm-mono mm-row-id",
+                        false,
+                        false,
+                        true,
+                    );
+                    stem_lbl.set_hexpand(true);
+                    stem_lbl.set_xalign(1.0);
+                    meta.append(&stem_lbl);
+                    info_box.append(&meta);
+                    rbox.append(&info_box);
+                    row.set_child(Some(&rbox));
+                    lb_c.append(&row);
+                }
+                if indices.len() > PREVIEW_CAP {
+                    append_empty_row(
+                        &lb_c,
+                        &format!(
+                            "他 {} 件はプレビュー省略中（チェックされた対象はすべて取り込まれます）",
+                            indices.len() - PREVIEW_CAP
+                        ),
+                    );
+                }
+            })
+        };
+
+        populate_list();
+
+        {
+            let pop = populate_list.clone();
+            filter_entry.connect_search_changed(move |_| pop());
+        }
+        for (_, chk) in src_checks_rc.iter() {
+            let pop = populate_list.clone();
+            chk.connect_toggled(move |_| pop());
+        }
+        for (k, chk) in kind_checks_rc.iter() {
+            let pop = populate_list.clone();
+            let sel_c = selected_ids.clone();
+            let scan_c = scan.clone();
+            let k_name = k.clone();
+            chk.connect_toggled(move |btn| {
+                {
+                    let mut set = sel_c.borrow_mut();
+                    for cand in &scan_c.candidates {
+                        if cand.kind == k_name {
+                            if btn.is_active() {
+                                set.insert(cand.doc_id.clone());
+                            } else {
+                                set.remove(&cand.doc_id);
+                            }
+                        }
+                    }
+                }
+                pop();
+            });
+        }
+        {
+            let pop = populate_list.clone();
+            let match_fn = matching_indices.clone();
+            let sel_c = selected_ids.clone();
+            let scan_c = scan.clone();
+            sel_all_btn.connect_clicked(move |_| {
+                {
+                    let mut set = sel_c.borrow_mut();
+                    for idx in match_fn() {
+                        set.insert(scan_c.candidates[idx].doc_id.clone());
+                    }
+                }
+                pop();
+            });
+        }
+        {
+            let pop = populate_list.clone();
+            let match_fn = matching_indices.clone();
+            let sel_c = selected_ids.clone();
+            let scan_c = scan.clone();
+            sel_none_btn.connect_clicked(move |_| {
+                {
+                    let mut set = sel_c.borrow_mut();
+                    for idx in match_fn() {
+                        set.remove(&scan_c.candidates[idx].doc_id);
+                    }
+                }
+                pop();
+            });
+        }
+
+        // 重複・秘密情報ポリシー
+        let pol_row = make_box(false, 10, "");
+        let conf_col = make_box(true, 4, "");
+        conf_col.set_hexpand(true);
+        conf_col.append(&make_field_label_left("重複時の処理:"));
+        let conflict_dd = gtk::DropDown::from_strings(&[
+            "既存ノートをスキップ（安全・既定）",
+            "既存ノートを上書き（旧版を履歴へ退避）",
+            "別名で追加（-imported を付与）",
+        ]);
+        conflict_dd.add_css_class("mm-filter-dd");
+        conf_col.append(&conflict_dd);
+        pol_row.append(&conf_col);
+
+        let sec_col = make_box(true, 4, "");
+        sec_col.set_hexpand(true);
+        sec_col.append(&make_field_label_left("秘密情報を含む項目:"));
+        let secret_dd = gtk::DropDown::from_strings(&[
+            "伏せ字化して取り込む（推奨）",
+            "秘密情報を含む項目をスキップ",
+        ]);
+        secret_dd.add_css_class("mm-filter-dd");
+        sec_col.append(&secret_dd);
+        pol_row.append(&sec_col);
+        bx.append(&pol_row);
+
+        dlg.set_extra_child(Some(&bx));
+        dlg.add_response("cancel", "キャンセル");
+        dlg.add_response("import", "選択した記憶を取り込む");
+        dlg.set_response_appearance("import", adw::ResponseAppearance::Suggested);
+        dlg.set_default_response(Some("import"));
+
+        let s = self.clone();
+        dlg.connect_response(None, move |_, resp| {
+            if resp != "import" {
+                return;
+            }
+            let active_srcs: Vec<String> = src_checks_rc
+                .iter()
+                .filter(|(_, c)| c.is_active())
+                .map(|(s, _)| s.clone())
+                .collect();
+            let active_kinds: Vec<String> = kind_checks_rc
+                .iter()
+                .filter(|(_, c)| c.is_active())
+                .map(|(k, _)| k.clone())
+                .collect();
+            let chosen_ids = selected_ids.borrow().clone();
+            if active_srcs.is_empty() || active_kinds.is_empty() || chosen_ids.is_empty() {
+                s.toast("取り込む記憶を 1 件以上選択してください");
+                return;
+            }
+            let conflict = match conflict_dd.selected() {
+                1 => ConflictPolicy::Overwrite,
+                2 => ConflictPolicy::Rename,
+                _ => ConflictPolicy::Skip,
+            };
+            let secret_policy = match secret_dd.selected() {
+                1 => ImportSecretPolicy::Skip,
+                _ => ImportSecretPolicy::Redact,
+            };
+            let opts = AgentImportOptions {
+                sources: active_srcs,
+                kinds: active_kinds,
+                selected_doc_ids: Some(chosen_ids),
+                conflict,
+                secret_policy,
+                dry_run: false,
+                reindex: true,
+            };
+            let store = s.store.clone();
+            let scan_go = scan.as_ref().clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let r = store.import_agent_memories(&scan_go, &opts);
+                let _ = tx.send(r);
+            });
+            s.toast("共有ノートへの取り込みを実行しています…");
+            let s2 = s.clone();
+            glib::timeout_add_local(Duration::from_millis(40), move || match rx.try_recv() {
+                Ok(Ok(rep)) => {
+                    s2.graph.dirty.set(true);
+                    let cur = s2
+                        .stack
+                        .visible_child_name()
+                        .map(|g| g.to_string())
+                        .unwrap_or_else(|| "storage".into());
+                    s2.activate_page(&cur);
+                    if let Ok(stats) = s2.store.get_overview_stats(false) {
+                        s2.update_sidebar_counts(&stats);
+                    }
+                    s2.toast(&format!(
+                        "取り込み完了: 追加 {} / 上書き {} / 別名 {} / 同一 {} / 伏せ字 {}",
+                        rep.added, rep.overwritten, rep.renamed, rep.unchanged, rep.redacted
+                    ));
+                    glib::ControlFlow::Break
+                }
+                Ok(Err(e)) => {
+                    s2.show_error("取り込みエラー", &e.to_string());
+                    glib::ControlFlow::Break
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+            });
+        });
+        dlg.present(Some(&self.window));
+    }
+
+    fn open_add_custom_source_dialog(self: &Rc<Self>) {
+        let chooser = gtk::FileDialog::builder()
+            .title("読み込む AI 記憶ディレクトリを選択")
+            .build();
+        let s = self.clone();
+        chooser.select_folder(
+            Some(&self.window),
+            None::<&gtk::gio::Cancellable>,
+            move |res| {
+                let Ok(file) = res else { return };
+                let Some(dir) = file.path() else {
+                    s.show_error("選択エラー", "ローカルのディレクトリを選択してください。");
+                    return;
+                };
+                let det = match s.store.inspect_custom_source_dir(&dir) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        s.show_error("ディレクトリ登録エラー", &e.to_string());
+                        return;
+                    }
+                };
+
+                let dlg = adw::AlertDialog::new(
+                    Some("外部・カスタム記憶ディレクトリを登録"),
+                    Some(&format!(
+                        "選択パス: {}\n自動判別結果: {}",
+                        det.path, det.summary
+                    )),
+                );
+                let bx = make_box(true, 8, "");
+
+                bx.append(&make_field_label_left("表示ラベル:"));
+                let label_entry = make_form_entry("例: サブPCの Claude 記憶 / Cursor ルール");
+                let default_label = dir
+                    .file_name()
+                    .and_then(|x| x.to_str())
+                    .unwrap_or("外部記憶");
+                label_entry.set_text(default_label);
+                bx.append(&label_entry);
+
+                bx.append(&make_field_label_left("ディレクトリの形式:"));
+                let fmt_labels: Vec<&str> = CustomSourceFormat::ALL
+                    .iter()
+                    .map(|f| f.label_ja())
+                    .collect();
+                let fmt_dd = gtk::DropDown::from_strings(&fmt_labels);
+                fmt_dd.add_css_class("mm-filter-dd");
+                fmt_dd.set_selected(0);
+                bx.append(&fmt_dd);
+
+                bx.append(&make_field_label_left("関連プロジェクトパス（任意）:"));
+                let proj_entry = make_form_entry("例: /etc/nixos（空欄でも可）");
+                bx.append(&proj_entry);
+
+                dlg.set_extra_child(Some(&bx));
+                dlg.add_response("cancel", "キャンセル");
+                dlg.add_response("add", "登録して索引を更新");
+                dlg.set_response_appearance("add", adw::ResponseAppearance::Suggested);
+                dlg.set_default_response(Some("add"));
+
+                let s2 = s.clone();
+                let dir2 = dir.clone();
+                dlg.connect_response(None, move |_, resp| {
+                    if resp != "add" {
+                        return;
+                    }
+                    let label = label_entry.text().to_string();
+                    let fmt = CustomSourceFormat::ALL
+                        .get(fmt_dd.selected() as usize)
+                        .copied()
+                        .unwrap_or(CustomSourceFormat::Auto);
+                    let project = proj_entry.text().to_string();
+
+                    s2.storage.add_source_btn.set_sensitive(false);
+                    s2.toast("ディレクトリを登録し、検索索引を更新しています…");
+                    let store = s2.store.clone();
+                    let dir_go = dir2.clone();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let r = store.add_custom_source(&dir_go, &label, fmt, &project);
+                        let _ = tx.send(r);
+                    });
+
+                    let s3 = s2.clone();
+                    glib::timeout_add_local(Duration::from_millis(40), move || match rx.try_recv() {
+                        Ok(Ok(added)) => {
+                            s3.storage.add_source_btn.set_sensitive(true);
+                            s3.graph.dirty.set(true);
+                            s3.load_storage_page();
+                            if let Ok(stats) = s3.store.get_overview_stats(false) {
+                                s3.update_sidebar_counts(&stats);
+                            }
+                            s3.toast(&format!("外部記憶ディレクトリを登録しました: {}", added.label));
+                            glib::ControlFlow::Break
+                        }
+                        Ok(Err(e)) => {
+                            s3.storage.add_source_btn.set_sensitive(true);
+                            s3.show_error("登録エラー", &e.to_string());
+                            glib::ControlFlow::Break
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            s3.storage.add_source_btn.set_sensitive(true);
+                            glib::ControlFlow::Break
+                        }
+                    });
+                });
+                dlg.present(Some(&s.window));
+            },
+        );
+    }
 }
 
 fn make_field_label_left(text: &str) -> gtk::Label {
@@ -3063,9 +4119,10 @@ fn make_icon_compose_button(tooltip: &str) -> gtk::Button {
 
 // ---- Application Entry ----
 
-fn parse_cli_route(args: &[std::ffi::OsString]) -> (bool, bool, Option<String>) {
+fn parse_cli_route(args: &[std::ffi::OsString]) -> (bool, bool, bool, Option<String>) {
     let mut open_graph = false;
     let mut open_github = false;
+    let mut open_storage = false;
     let mut focus_id: Option<String> = None;
     let mut idx = 0usize;
     while idx < args.len() {
@@ -3074,6 +4131,8 @@ fn parse_cli_route(args: &[std::ffi::OsString]) -> (bool, bool, Option<String>) 
             open_graph = true;
         } else if arg == "--github" {
             open_github = true;
+        } else if arg == "--storage" {
+            open_storage = true;
         } else if arg == "--focus" {
             if let Some(next) = args.get(idx + 1) {
                 let id = next.to_string_lossy();
@@ -3091,13 +4150,14 @@ fn parse_cli_route(args: &[std::ffi::OsString]) -> (bool, bool, Option<String>) 
         }
         idx += 1;
     }
-    (open_graph, open_github, focus_id)
+    (open_graph, open_github, open_storage, focus_id)
 }
 
 pub fn build_and_run(
     smoke_test: bool,
     start_graph: bool,
     start_github: bool,
+    start_storage: bool,
     focus_doc_id: Option<String>,
 ) -> i32 {
     let flags = if smoke_test {
@@ -3111,7 +4171,7 @@ pub fn build_and_run(
         .build();
 
     let state_cell: Rc<RefCell<Option<Rc<AppState>>>> = Rc::new(RefCell::new(None));
-    let pending_route: Rc<RefCell<Option<(bool, bool, Option<String>)>>> =
+    let pending_route: Rc<RefCell<Option<(bool, bool, bool, Option<String>)>>> =
         Rc::new(RefCell::new(None));
     let sc_clone = state_cell.clone();
     let pending_act = pending_route.clone();
@@ -3122,10 +4182,12 @@ pub fn build_and_run(
         let sc_cmd = state_cell.clone();
         app.connect_command_line(move |app_ref, cli| {
             let args = cli.arguments();
-            let (open_graph, open_github, focus) = parse_cli_route(&args);
-            *pending_cmd.borrow_mut() = Some((open_graph, open_github, focus));
+            let (open_graph, open_github, open_storage, focus) = parse_cli_route(&args);
+            *pending_cmd.borrow_mut() = Some((open_graph, open_github, open_storage, focus));
             app_ref.activate();
-            if let Some((open_graph, open_github, focus)) = pending_cmd.borrow_mut().take() {
+            if let Some((open_graph, open_github, open_storage, focus)) =
+                pending_cmd.borrow_mut().take()
+            {
                 if let Some(ref st) = *sc_cmd.borrow() {
                     if open_graph || focus.is_some() {
                         if focus.is_some() {
@@ -3137,6 +4199,8 @@ pub fn build_and_run(
                         }
                     } else if open_github {
                         st.switch_to_page("github");
+                    } else if open_storage {
+                        st.switch_to_page("storage");
                     }
                     st.window.present();
                 }
@@ -3382,6 +4446,7 @@ pub fn build_and_run(
         let (opencode_page, opencode_w) = build_opencode_page();
         let (agy_page, agy_w) = build_antigravity_page();
         let (github_page, github_w) = build_github_page(&store);
+        let (storage_page, storage_w) = build_storage_page();
         let (config_page, config_w) = build_config_page(&store);
         let (index_page, index_w) = build_index_page(&store);
 
@@ -3395,6 +4460,7 @@ pub fn build_and_run(
         stack.add_named(&opencode_page, Some("opencode"));
         stack.add_named(&agy_page, Some("antigravity"));
         stack.add_named(&github_page, Some("github"));
+        stack.add_named(&storage_page, Some("storage"));
         stack.add_named(&config_page, Some("config"));
         stack.add_named(&index_page, Some("index"));
 
@@ -3428,6 +4494,7 @@ pub fn build_and_run(
             opencode: opencode_w,
             agy: agy_w,
             github: github_w,
+            storage: storage_w,
             config: config_w,
             index: index_w,
         });
@@ -3442,20 +4509,26 @@ pub fn build_and_run(
         );
         register_shortcuts(app_ref, &st);
 
-        let route = pending_act
-            .borrow_mut()
-            .take()
-            .unwrap_or_else(|| (start_graph, start_github, init_focus_doc_id.clone()));
-        if route.0 || route.2.is_some() {
-            if route.2.is_some() {
+        let route = pending_act.borrow_mut().take().unwrap_or_else(|| {
+            (
+                start_graph,
+                start_github,
+                start_storage,
+                init_focus_doc_id.clone(),
+            )
+        });
+        if route.0 || route.3.is_some() {
+            if route.3.is_some() {
                 st.graph.dirty.set(true);
             }
             st.switch_to_page("graph");
-            if let Some(ref id) = route.2 {
+            if let Some(ref id) = route.3 {
                 st.graph.canvas.select_and_focus_node(id);
             }
         } else if route.1 {
             st.switch_to_page("github");
+        } else if route.2 {
+            st.switch_to_page("storage");
         } else {
             st.switch_to_page("search");
             st.load_search_results(true);
@@ -3476,6 +4549,7 @@ pub fn build_and_run(
                     "opencode",
                     "antigravity",
                     "github",
+                    "storage",
                     "config",
                     "index",
                     "search",
@@ -3499,6 +4573,9 @@ pub fn build_and_run(
         }
         if start_github {
             launch_args.push("--github".to_string());
+        }
+        if start_storage {
+            launch_args.push("--storage".to_string());
         }
         if let Some(ref id) = focus_doc_id {
             launch_args.push("--focus".to_string());
@@ -3613,7 +4690,7 @@ fn register_shortcuts(app: &adw::Application, st: &Rc<AppState>) {
                 .unwrap_or_default();
             if cur == "github" {
                 s.run_github_sync_async(true);
-            } else if s.store.paths.github_config().is_file() {
+            } else if s.store.paths().github_config().is_file() {
                 s.run_github_sync_async(false);
             } else {
                 s.switch_to_page("github");
@@ -3645,6 +4722,7 @@ fn build_search_page() -> (gtk::Widget, SearchWidgets) {
         "Codex",
         "OpenCode",
         "Antigravity",
+        "外部記憶",
     ]);
     source_dd.set_hexpand(true);
     source_dd.add_css_class("mm-filter-dd");
@@ -3745,6 +4823,13 @@ fn build_shared_page() -> (gtk::Widget, SharedWidgets) {
     filter_entry.set_hexpand(true);
     filter_entry.add_css_class("mm-search-entry");
     srow.append(&filter_entry);
+    let import_btn = gtk::Button::builder()
+        .icon_name("folder-download-symbolic")
+        .tooltip_text("既存の AI 記憶・外部フォルダから共有ノートへ取り込む")
+        .build();
+    import_btn.add_css_class("mm-action");
+    import_btn.add_css_class("mm-icon-btn");
+    srow.append(&import_btn);
     let new_btn = make_icon_compose_button("新しい共有ノートを作成");
     srow.append(&new_btn);
     toolbar.append(&srow);
@@ -3831,6 +4916,7 @@ fn build_shared_page() -> (gtk::Widget, SharedWidgets) {
         paned.upcast(),
         SharedWidgets {
             filter_entry,
+            import_btn,
             new_btn,
             save_btn,
             listbox,
@@ -4371,6 +5457,42 @@ fn build_config_page(store: &MemoryStore) -> (gtk::Widget, ConfigWidgets) {
     sec_gh.append(&gh_grp);
     page.append(&sec_gh);
 
+    // Section 2.4: 保存先・読み込み設定 (専用画面への案内カード)
+    let sec_st = make_box(true, 8, "");
+    sec_st.append(&make_settings_section_header("保存ディレクトリ・外部記憶読み込み"));
+    let st_grp = make_box(true, 0, "mm-settings-group");
+    let st_row = make_box(false, 12, "mm-settings-row");
+    let st_left = make_box(true, 3, "");
+    st_left.set_hexpand(true);
+    st_left.set_valign(gtk::Align::Center);
+    let st_title_row = make_box(false, 8, "");
+    st_title_row.append(&make_label(
+        "保存先ディレクトリ変更・AI 記憶の読み込み",
+        "mm-settings-row-title",
+        false,
+        false,
+        false,
+    ));
+    let storage_link_badge = make_label("既定", "mm-badge", false, false, false);
+    st_title_row.append(&storage_link_badge);
+    st_left.append(&st_title_row);
+    let storage_link_summary = make_label(
+        "保存ディレクトリの移行、既存 AI 記憶の一括取込、外部フォルダの登録を行えます。",
+        "mm-muted",
+        true,
+        false,
+        false,
+    );
+    st_left.append(&storage_link_summary);
+    st_row.append(&st_left);
+    let storage_open_page_btn = gtk::Button::with_label("保存先・読み込み画面を開く");
+    storage_open_page_btn.add_css_class("mm-action");
+    storage_open_page_btn.set_valign(gtk::Align::Center);
+    st_row.append(&storage_open_page_btn);
+    st_grp.append(&st_row);
+    sec_st.append(&st_grp);
+    page.append(&sec_st);
+
     // Section 2.5: エクスポート / インポート
     let sec_io = make_box(true, 8, "");
     sec_io.append(&make_settings_section_header(
@@ -4431,7 +5553,7 @@ fn build_config_page(store: &MemoryStore) -> (gtk::Widget, ConfigWidgets) {
 
     sec_io.append(&io_grp);
     sec_io.append(&make_label(
-        "共有記憶（~/.local/share/agent-memory/）のみを対象とし、出力ファイルは権限 0600 で保存されます。インポート時は秘密情報・整合性を検証したうえで検索索引を自動更新します。",
+        "共有記憶データディレクトリ（notes / history / trash / config.json）を対象とし、出力ファイルは権限 0600 で保存されます。インポート時は秘密情報・整合性を検証したうえで検索索引を自動更新します。",
         "mm-settings-caption",
         true,
         false,
@@ -4443,16 +5565,17 @@ fn build_config_page(store: &MemoryStore) -> (gtk::Widget, ConfigWidgets) {
     let sec3 = make_box(true, 8, "");
     sec3.set_vexpand(true);
     sec3.append(&make_settings_section_header("バックアップ (backups/)"));
-    sec3.append(&make_label(
+    let backups_path_label = make_label(
         &format!(
             "所在地: {}（install が書き換えた各ツールの設定や Markdown 編集前の写し）",
-            store.paths.backups().display()
+            store.paths().backups().display()
         ),
         "mm-settings-caption mm-mono",
         true,
         true,
         false,
-    ));
+    );
+    sec3.append(&backups_path_label);
 
     let split_card = make_box(true, 0, "mm-backup-split-card");
     let paned = make_master_detail(340);
@@ -4507,9 +5630,13 @@ fn build_config_page(store: &MemoryStore) -> (gtk::Widget, ConfigWidgets) {
             gh_link_badge,
             gh_link_summary,
             gh_open_page_btn,
+            storage_link_badge,
+            storage_link_summary,
+            storage_open_page_btn,
             export_summary_label,
             export_btn,
             import_btn,
+            backups_path_label,
             backup_listbox,
             backup_title,
             backup_meta,
@@ -4565,7 +5692,7 @@ fn build_index_page(store: &MemoryStore) -> (gtk::Widget, IndexWidgets) {
     sec1.append(&tiles);
 
     sec1.append(&make_label(
-        &format!("所在地: {}", store.paths.index_db().display()),
+        &format!("所在地: {}", store.paths().index_db().display()),
         "mm-settings-caption mm-mono",
         true,
         true,
@@ -4611,7 +5738,7 @@ fn build_index_page(store: &MemoryStore) -> (gtk::Widget, IndexWidgets) {
     sec3.append(&make_label(
         &format!(
             "所在地: {}（時刻・エージェント・注入した記憶 ID と一致度）",
-            store.paths.state().join("recall.log").display()
+            store.paths().state().join("recall.log").display()
         ),
         "mm-settings-caption mm-mono",
         true,
@@ -4795,6 +5922,12 @@ fn connect_all_signals(
     {
         let s = st.clone();
         st.shared
+            .import_btn
+            .connect_clicked(move |_| s.open_agent_import_dialog(None));
+    }
+    {
+        let s = st.clone();
+        st.shared
             .new_btn
             .connect_clicked(move |_| s.reset_shared_editor("", "/etc/nixos", "", "", ""));
     }
@@ -4904,7 +6037,10 @@ fn connect_all_signals(
             };
             let dlg = adw::AlertDialog::new(
                 Some(&format!("共有ノート「{stem}」をゴミ箱へ移動しますか？")),
-                Some("取り消したノートは ~/.local/share/agent-memory/trash/ に移動し、いつでも復元できます。"),
+                Some(&format!(
+                    "取り消したノートは {} に移動し、いつでも復元できます。",
+                    s.store.paths().trash().display()
+                )),
             );
             let reason_entry = gtk::Entry::new();
             reason_entry.set_placeholder_text(Some("取り消しの理由（必須）"));
@@ -5656,6 +6792,73 @@ fn connect_all_signals(
     }
     {
         let s = st.clone();
+        st.config.storage_open_page_btn.connect_clicked(move |_| {
+            s.switch_to_page("storage");
+        });
+    }
+    // Storage & Agent Import page signals
+    {
+        let s = st.clone();
+        st.storage.change_dir_btn.connect_clicked(move |_| {
+            s.open_change_data_dir_dialog();
+        });
+    }
+    {
+        let s = st.clone();
+        st.storage.reset_dir_btn.connect_clicked(move |_| {
+            s.open_reset_data_dir_dialog();
+        });
+    }
+    {
+        let s = st.clone();
+        st.storage.open_dir_btn.connect_clicked(move |_| {
+            let dir = s.store.paths().data;
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                s.show_error("フォルダ作成エラー", &e.to_string());
+                return;
+            }
+            let uri = format!("file://{}", dir.display());
+            if gtk::gio::AppInfo::launch_default_for_uri(&uri, gtk::gio::AppLaunchContext::NONE)
+                .is_err()
+                && std::process::Command::new("xdg-open").arg(&dir).spawn().is_err()
+            {
+                s.toast(&format!("保存先: {}", dir.display()));
+            }
+        });
+    }
+    {
+        let s = st.clone();
+        st.storage.import_local_btn.connect_clicked(move |_| {
+            s.open_agent_import_dialog(None);
+        });
+    }
+    {
+        let s = st.clone();
+        st.storage.import_dir_btn.connect_clicked(move |_| {
+            let chooser = gtk::FileDialog::builder()
+                .title("取り込み元のフォルダを選択")
+                .build();
+            let s2 = s.clone();
+            chooser.select_folder(
+                Some(&s.window),
+                None::<&gtk::gio::Cancellable>,
+                move |res| {
+                    let Ok(file) = res else { return };
+                    if let Some(dir) = file.path() {
+                        s2.open_agent_import_dialog(Some(dir));
+                    }
+                },
+            );
+        });
+    }
+    {
+        let s = st.clone();
+        st.storage.add_source_btn.connect_clicked(move |_| {
+            s.open_add_custom_source_dialog();
+        });
+    }
+    {
+        let s = st.clone();
         st.config.export_btn.connect_clicked(move |_| {
             s.open_export_dialog();
         });
@@ -5824,7 +7027,7 @@ mod tests {
                 assert_ne!(title, "AI 共有記憶", "missing page_meta entry for {pid}");
             }
         }
-        assert_eq!(seen.len(), 12);
+        assert_eq!(seen.len(), 13);
     }
 
     #[test]

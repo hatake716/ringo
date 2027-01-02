@@ -2,9 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use chrono::{DateTime, Local, NaiveDateTime, Utc};
 use regex::Regex;
@@ -14,6 +13,9 @@ use similar::TextDiff;
 use crate::adapters::{
     antigravity_roots, choose_antigravity_brain, first_md_heading, mtime_secs, open_readonly,
     parse_time, project_key, read_lossy, user_request_re, SOURCE_ORDER,
+};
+use crate::agent_import::{
+    self, AgentImportOptions, AgentImportReport, AgentImportScan,
 };
 use crate::frontmatter::{dump, parse as parse_frontmatter, FmValue};
 use crate::github::{
@@ -27,8 +29,12 @@ use crate::notes::{
     atomic_write_text, file_stamp_now, forget_note, normalize_name, one_line, reserve_file,
     save_note, stamp_now, TYPES as NOTE_TYPES,
 };
-use crate::paths::{ensure_private_dir, AppError, Paths};
+use crate::paths::{ensure_private_dir, set_mode_if_supported, AppError, Paths};
 use crate::scrub::{find_secrets, redact};
+use crate::storage::{
+    self, CustomSourceConfig, CustomSourceFormat, DetectedSourceInfo, StorageChangeReport,
+    StorageInfo, StorageMigrationMode, StorageTargetInspection,
+};
 
 pub fn source_label(src: &str) -> &'static str {
     match src {
@@ -37,6 +43,7 @@ pub fn source_label(src: &str) -> &'static str {
         "codex" => "Codex",
         "opencode" => "OpenCode",
         "antigravity" => "Antigravity",
+        "external" => "外部記憶",
         _ => "その他",
     }
 }
@@ -277,29 +284,53 @@ pub struct AgyMdItem {
     pub raw_text: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct CustomSourceStatus {
+    pub config: CustomSourceConfig,
+    pub exists: bool,
+    pub detected_summary: String,
+    pub approx_items: usize,
+    pub effective_source: String,
+}
+
 #[derive(Clone)]
 pub struct MemoryStore {
-    pub paths: Paths,
+    paths: Arc<RwLock<Paths>>,
 }
 
 impl MemoryStore {
     pub fn new(paths: Paths) -> Self {
-        Self { paths }
+        Self {
+            paths: Arc::new(RwLock::new(paths)),
+        }
     }
 
     pub fn from_env() -> Self {
         Self::new(Paths::resolve())
     }
 
+    pub fn paths(&self) -> Paths {
+        self.paths
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_paths(&self, new_paths: Paths) {
+        *self.paths.write().unwrap_or_else(|e| e.into_inner()) = new_paths;
+    }
+
     pub fn refresh_index(&self, force: bool) -> Result<(RefreshResult, usize), AppError> {
-        let idx = Index::open(&self.paths)?;
+        let paths = self.paths();
+        let idx = Index::open(&paths)?;
         let res = idx.refresh(force, true)?;
         let total = idx.stats().total;
         Ok((res, total))
     }
 
     pub fn rebuild_index_from_scratch(&self) -> Result<(RefreshResult, usize), AppError> {
-        let base = self.paths.index_db();
+        let paths = self.paths();
+        let base = paths.index_db();
         let base_s = base.to_string_lossy();
         for suf in ["", "-wal", "-shm"] {
             let _ = fs::remove_file(format!("{base_s}{suf}"));
@@ -308,12 +339,14 @@ impl MemoryStore {
     }
 
     pub fn build_graph(&self, opts: &GraphBuildOptions) -> Result<GraphData, AppError> {
-        let idx = Index::open(&self.paths)?;
+        let paths = self.paths();
+        let idx = Index::open(&paths)?;
         GraphData::build_from_index(&idx, opts)
     }
 
     pub fn get_overview_stats(&self, refresh: bool) -> Result<OverviewStats, AppError> {
-        let idx = Index::open(&self.paths)?;
+        let paths = self.paths();
+        let idx = Index::open(&paths)?;
         let mut config_error = None;
         if refresh {
             if let Err(AppError::Config(msg)) = idx.refresh(false, true) {
@@ -323,7 +356,7 @@ impl MemoryStore {
         let stats = idx.stats();
         let mut db_size = 0u64;
         let mut db_mtime = 0.0f64;
-        let base = self.paths.index_db();
+        let base = paths.index_db();
         let base_s = base.to_string_lossy();
         for suf in ["", "-wal", "-shm"] {
             let p = PathBuf::from(format!("{base_s}{suf}"));
@@ -352,9 +385,9 @@ impl MemoryStore {
             index_path: stats.index_path,
             index_size: db_size,
             index_mtime: db_mtime,
-            notes_count: count_md(self.paths.notes()),
-            history_count: count_md(self.paths.history()),
-            trash_count: count_md(self.paths.trash()),
+            notes_count: count_md(paths.notes()),
+            history_count: count_md(paths.history()),
+            trash_count: count_md(paths.trash()),
             backups_count: self.list_backups().len(),
             recall_total: recall_entries.len(),
             recall_injected: recall_entries.iter().filter(|e| !e.items.is_empty()).count(),
@@ -370,7 +403,8 @@ impl MemoryStore {
         limit: usize,
         refresh: bool,
     ) -> Result<Vec<Hit>, AppError> {
-        let idx = Index::open(&self.paths)?;
+        let paths = self.paths();
+        let idx = Index::open(&paths)?;
         if refresh {
             let _ = idx.refresh(false, true);
         }
@@ -495,7 +529,8 @@ impl MemoryStore {
     }
 
     pub fn get_doc(&self, doc_id: &str) -> Result<Option<DocDetail>, AppError> {
-        let idx = Index::open(&self.paths)?;
+        let paths = self.paths();
+        let idx = Index::open(&paths)?;
         let Some(doc) = idx.get(doc_id) else {
             return Ok(None);
         };
@@ -525,12 +560,13 @@ impl MemoryStore {
     }
 
     pub fn list_shared_notes(&self, query_text: &str) -> Vec<SharedNoteItem> {
-        let root = self.paths.notes();
+        let paths = self.paths();
+        let root = paths.notes();
         if !root.is_dir() {
             return Vec::new();
         }
         let mut corrections_map: HashMap<String, Vec<String>> = HashMap::new();
-        if let Ok(idx) = Index::open(&self.paths) {
+        if let Ok(idx) = Index::open(&paths) {
             if let Ok(mut stmt) = idx
                 .connection()
                 .prepare("SELECT target, by_id FROM corrections")
@@ -657,8 +693,9 @@ impl MemoryStore {
         original_stem: Option<&str>,
         trigger_backup: bool,
     ) -> Result<crate::notes::SaveNoteResult, AppError> {
+        let paths = self.paths();
         let res = save_note(
-            &self.paths,
+            &paths,
             name,
             description,
             body,
@@ -670,10 +707,10 @@ impl MemoryStore {
         if let Some(orig) = original_stem {
             if let Ok(orig_norm) = normalize_name(orig) {
                 if orig_norm != res.name {
-                    let old_path = self.paths.notes().join(format!("{orig_norm}.md"));
+                    let old_path = paths.notes().join(format!("{orig_norm}.md"));
                     if old_path.exists() {
                         let _ = forget_note(
-                            &self.paths,
+                            &paths,
                             orig,
                             &format!("ノート名を {} へ変更", res.name),
                             agent,
@@ -684,7 +721,7 @@ impl MemoryStore {
         }
         let _ = self.refresh_index(false);
         if trigger_backup {
-            github::trigger_auto_backup(&self.paths, agent, &format!("save {}", res.id));
+            github::trigger_auto_backup(&paths, agent, &format!("save {}", res.id));
         }
         Ok(res)
     }
@@ -729,15 +766,17 @@ impl MemoryStore {
     }
 
     pub fn forget_shared_note(&self, name: &str, reason: &str, agent: &str) -> Result<PathBuf, AppError> {
-        let res = forget_note(&self.paths, name, reason, agent)?;
+        let paths = self.paths();
+        let res = forget_note(&paths, name, reason, agent)?;
         let _ = self.refresh_index(false);
         let stem = normalize_name(name).unwrap_or_else(|_| name.to_string());
-        github::trigger_auto_backup(&self.paths, agent, &format!("forget shared:{stem}"));
+        github::trigger_auto_backup(&paths, agent, &format!("forget shared:{stem}"));
         Ok(res)
     }
 
     pub fn list_history(&self, stem_filter: &str) -> Vec<HistoryItem> {
-        let root = self.paths.history();
+        let paths = self.paths();
+        let root = paths.history();
         if !root.is_dir() {
             return Vec::new();
         }
@@ -780,7 +819,7 @@ impl MemoryStore {
             let ts = parse_compact_stamp(&stamp_str)
                 .or_else(|| md.and_then(|m| m.get_str("modified")).and_then(parse_time))
                 .unwrap_or_else(|| mtime_secs(&st));
-            let current_path = self.paths.notes().join(format!("{stem}.md"));
+            let current_path = paths.notes().join(format!("{stem}.md"));
             let has_current = current_path.is_file();
             let diff_with_current = if has_current {
                 read_lossy(&current_path)
@@ -824,10 +863,11 @@ impl MemoryStore {
     }
 
     pub fn restore_from_history(&self, history_path: &Path) -> Result<crate::notes::SaveNoteResult, AppError> {
+        let paths = self.paths();
         let target = history_path.canonicalize().map_err(|_| {
             AppError::Note(format!("履歴ファイルが見つかりません: {}", history_path.display()))
         })?;
-        let hist_root = self.paths.history().canonicalize().unwrap_or_else(|_| self.paths.history());
+        let hist_root = paths.history().canonicalize().unwrap_or_else(|_| paths.history());
         if target.parent() != Some(&hist_root) || !target.is_file() {
             return Err(AppError::Note(format!(
                 "履歴ファイルが見つかりません: {}",
@@ -863,15 +903,16 @@ impl MemoryStore {
             .unwrap_or("user");
         let corrects = meta.get("corrects").map(|v| v.as_string_list()).unwrap_or_default();
         let res = self.save_shared_note_inner(&stem, &description, &body, note_type, project, agent, &corrects, None, false)?;
-        github::trigger_auto_backup(&self.paths, "history-restore", &format!("履歴から復元 {}", res.id));
+        github::trigger_auto_backup(&paths, "history-restore", &format!("履歴から復元 {}", res.id));
         Ok(res)
     }
 
     pub fn delete_history_file(&self, history_path: &Path) -> Result<(), AppError> {
+        let paths = self.paths();
         let target = history_path.canonicalize().map_err(|_| {
             AppError::Note(format!("履歴ファイルが見つかりません: {}", history_path.display()))
         })?;
-        let hist_root = self.paths.history().canonicalize().unwrap_or_else(|_| self.paths.history());
+        let hist_root = paths.history().canonicalize().unwrap_or_else(|_| paths.history());
         if target.parent() != Some(&hist_root) || !target.is_file() {
             return Err(AppError::Note(format!(
                 "履歴ファイルが見つかりません: {}",
@@ -879,12 +920,13 @@ impl MemoryStore {
             )));
         }
         fs::remove_file(&target)?;
-        github::trigger_auto_backup(&self.paths, "history-delete", "変更履歴を削除");
+        github::trigger_auto_backup(&paths, "history-delete", "変更履歴を削除");
         Ok(())
     }
 
     pub fn list_trash(&self, query_text: &str) -> Vec<TrashItem> {
-        let root = self.paths.trash();
+        let paths = self.paths();
+        let root = paths.trash();
         if !root.is_dir() {
             return Vec::new();
         }
@@ -958,10 +1000,11 @@ impl MemoryStore {
     }
 
     pub fn restore_from_trash(&self, trash_path: &Path) -> Result<crate::notes::SaveNoteResult, AppError> {
+        let paths = self.paths();
         let target = trash_path.canonicalize().map_err(|_| {
             AppError::Note(format!("ゴミ箱のファイルが見つかりません: {}", trash_path.display()))
         })?;
-        let trash_root = self.paths.trash().canonicalize().unwrap_or_else(|_| self.paths.trash());
+        let trash_root = paths.trash().canonicalize().unwrap_or_else(|_| paths.trash());
         if target.parent() != Some(&trash_root) || !target.is_file() {
             return Err(AppError::Note(format!(
                 "ゴミ箱のファイルが見つかりません: {}",
@@ -1016,15 +1059,16 @@ impl MemoryStore {
         }
         let _ = fs::remove_file(&target);
         let _ = self.refresh_index(false);
-        github::trigger_auto_backup(&self.paths, "trash-restore", &format!("ゴミ箱から復元 {}", res.id));
+        github::trigger_auto_backup(&paths, "trash-restore", &format!("ゴミ箱から復元 {}", res.id));
         Ok(res)
     }
 
     pub fn delete_trash_file(&self, trash_path: &Path) -> Result<(), AppError> {
+        let paths = self.paths();
         let target = trash_path.canonicalize().map_err(|_| {
             AppError::Note(format!("ゴミ箱のファイルが見つかりません: {}", trash_path.display()))
         })?;
-        let trash_root = self.paths.trash().canonicalize().unwrap_or_else(|_| self.paths.trash());
+        let trash_root = paths.trash().canonicalize().unwrap_or_else(|_| paths.trash());
         if target.parent() != Some(&trash_root) || !target.is_file() {
             return Err(AppError::Note(format!(
                 "ゴミ箱のファイルが見つかりません: {}",
@@ -1032,12 +1076,13 @@ impl MemoryStore {
             )));
         }
         fs::remove_file(&target)?;
-        github::trigger_auto_backup(&self.paths, "trash-delete", "ゴミ箱のファイルを削除");
+        github::trigger_auto_backup(&paths, "trash-delete", "ゴミ箱のファイルを削除");
         Ok(())
     }
 
     pub fn get_config(&self) -> ConfigState {
-        let cfg_path = self.paths.config();
+        let paths = self.paths();
+        let cfg_path = paths.config();
         let exists = cfg_path.is_file();
         if exists && fs::read_to_string(&cfg_path).is_err() {
             return ConfigState {
@@ -1049,7 +1094,7 @@ impl MemoryStore {
                 error: Some("設定ファイルを読めません".into()),
             };
         }
-        match load_config(&self.paths) {
+        match load_config(&paths) {
             Ok(parsed) => {
                 let mut srcs: Vec<String> = parsed.exclude_sources.into_iter().collect();
                 srcs.sort();
@@ -1113,21 +1158,23 @@ impl MemoryStore {
             }
         }
 
-        ensure_private_dir(&self.paths.data)?;
+        let paths = self.paths();
+        ensure_private_dir(&paths.data)?;
         let text = serde_json::to_string_pretty(&serde_json::json!({
             "exclude_sources": cleaned_sources,
             "exclude_projects": cleaned_projects,
         }))
         .unwrap_or_else(|_| "{}".to_string())
             + "\n";
-        atomic_write_text(&self.paths.config(), &text, 0o600)?;
+        atomic_write_text(&paths.config(), &text, 0o600)?;
         let _ = self.refresh_index(true);
-        github::trigger_auto_backup(&self.paths, "config", "除外設定 config.json の更新");
+        github::trigger_auto_backup(&paths, "config", "除外設定 config.json の更新");
         Ok(self.get_config())
     }
 
     pub fn reset_config(&self) -> Result<ConfigState, AppError> {
-        match fs::remove_file(self.paths.config()) {
+        let paths = self.paths();
+        match fs::remove_file(paths.config()) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
@@ -1137,12 +1184,13 @@ impl MemoryStore {
             }
         }
         let _ = self.refresh_index(true);
-        github::trigger_auto_backup(&self.paths, "config", "除外設定 config.json のリセット");
+        github::trigger_auto_backup(&paths, "config", "除外設定 config.json のリセット");
         Ok(self.get_config())
     }
 
     fn live_path_for_backup(&self, agent: &str, filename: &str) -> Option<PathBuf> {
-        let h = &self.paths.home;
+        let paths = self.paths();
+        let h = &paths.home;
         Some(match (agent, filename) {
             ("claude", "CLAUDE.md") => h.join(".claude/CLAUDE.md"),
             ("claude", "settings.json") => h.join(".claude/settings.json"),
@@ -1156,13 +1204,14 @@ impl MemoryStore {
             ("antigravity", "AGENTS.md") => h.join(".gemini/config/AGENTS.md"),
             ("antigravity", "mcp_config.json") => h.join(".gemini/config/mcp_config.json"),
             ("antigravity", "hooks.json") => h.join(".gemini/config/hooks.json"),
-            ("config", "config.json") => self.paths.config(),
+            ("config", "config.json") => paths.config(),
             _ => return None,
         })
     }
 
     pub fn list_backups(&self) -> Vec<BackupItem> {
-        let root = self.paths.backups();
+        let paths = self.paths();
+        let root = paths.backups();
         if !root.is_dir() {
             return Vec::new();
         }
@@ -1249,14 +1298,14 @@ impl MemoryStore {
     }
 
     pub fn restore_backup(&self, backup_path: &Path) -> Result<PathBuf, AppError> {
+        let paths = self.paths();
         let target = backup_path.canonicalize().map_err(|_| {
             AppError::Note(format!("バックアップファイルが見つかりません: {}", backup_path.display()))
         })?;
-        let backups_root = self
-            .paths
+        let backups_root = paths
             .backups()
             .canonicalize()
-            .unwrap_or_else(|_| self.paths.backups());
+            .unwrap_or_else(|_| paths.backups());
         if !target.starts_with(&backups_root) || !target.is_file() {
             return Err(AppError::Note(format!(
                 "バックアップファイルが見つかりません: {}",
@@ -1294,10 +1343,10 @@ impl MemoryStore {
         }
         let content = read_lossy(&target)?;
         atomic_write_text(&dest, &content, 0o600)?;
-        if dest == self.paths.config() || self.is_allowed_md_path(&dest) {
-            let _ = self.refresh_index(dest == self.paths.config());
+        if dest == paths.config() || self.is_allowed_md_path(&dest) {
+            let _ = self.refresh_index(dest == paths.config());
             github::trigger_auto_backup(
-                &self.paths,
+                &paths,
                 "backup-restore",
                 &format!("バックアップから復元 ({agent})"),
             );
@@ -1306,7 +1355,8 @@ impl MemoryStore {
     }
 
     pub fn get_doctor_status(&self) -> Result<Vec<DoctorEntry>, AppError> {
-        let wiring = Wiring::new(&self.paths);
+        let paths = self.paths();
+        let wiring = Wiring::new(&paths);
         let mut out = Vec::new();
         for agent in AGENTS {
             let st = wiring.status(agent)?;
@@ -1323,7 +1373,8 @@ impl MemoryStore {
         &self,
         hooks: Option<bool>,
     ) -> (BTreeMap<String, Vec<String>>, BTreeMap<String, String>) {
-        let wiring = Wiring::new(&self.paths);
+        let paths = self.paths();
+        let wiring = Wiring::new(&paths);
         let mut logs = BTreeMap::new();
         let mut errors = BTreeMap::new();
         for agent in AGENTS {
@@ -1340,9 +1391,10 @@ impl MemoryStore {
     }
 
     pub fn list_recall_log(&self, limit: usize, only_injected: bool) -> Vec<RecallLogEntry> {
+        let paths = self.paths();
         let mut entries = Vec::new();
         for name in ["recall.log.1", "recall.log"] {
-            let path = self.paths.state().join(name);
+            let path = paths.state().join(name);
             let Ok(text) = read_lossy(&path) else {
                 continue;
             };
@@ -1394,13 +1446,14 @@ impl MemoryStore {
     }
 
     pub fn clear_recall_log(&self) {
+        let paths = self.paths();
         for name in ["recall.log", "recall.log.1"] {
-            let _ = fs::remove_file(self.paths.state().join(name));
+            let _ = fs::remove_file(paths.state().join(name));
         }
     }
 
     pub fn get_export_counts(&self) -> crate::transfer::ExportCounts {
-        crate::transfer::count_exportable(&self.paths)
+        crate::transfer::count_exportable(&self.paths())
     }
 
     pub fn export_memory_bundle(
@@ -1408,15 +1461,16 @@ impl MemoryStore {
         dest: &Path,
         opts: &crate::transfer::ExportOptions,
     ) -> Result<crate::transfer::ExportReport, AppError> {
-        crate::transfer::export_to_file(&self.paths, dest, opts)
+        crate::transfer::export_to_file(&self.paths(), dest, opts)
     }
 
     pub fn inspect_import_bundle(
         &self,
         src: &Path,
     ) -> Result<(crate::transfer::ExportBundle, crate::transfer::ImportPreview), AppError> {
+        let paths = self.paths();
         let bundle = crate::transfer::read_bundle_file(src)?;
-        let preview = crate::transfer::preview_import(&self.paths, &bundle)?;
+        let preview = crate::transfer::preview_import(&paths, &bundle)?;
         Ok((bundle, preview))
     }
 
@@ -1425,7 +1479,8 @@ impl MemoryStore {
         bundle: &crate::transfer::ExportBundle,
         opts: &crate::transfer::ImportOptions,
     ) -> Result<crate::transfer::ImportReport, AppError> {
-        let rep = crate::transfer::import_bundle(&self.paths, bundle, opts)?;
+        let paths = self.paths();
+        let rep = crate::transfer::import_bundle(&paths, bundle, opts)?;
         if !opts.dry_run {
             let changed = rep.notes.added
                 + rep.notes.overwritten
@@ -1438,34 +1493,34 @@ impl MemoryStore {
                 + rep.trash.renamed
                 + usize::from(rep.config == crate::transfer::ConfigImportStatus::Imported);
             if changed > 0 {
-                github::trigger_auto_backup(&self.paths, "import", "JSON インポート");
+                github::trigger_auto_backup(&paths, "import", "JSON インポート");
             }
         }
         Ok(rep)
     }
 
     pub fn get_github_config(&self) -> Result<GitHubBackupConfig, AppError> {
-        github::load_github_config(&self.paths)
+        github::load_github_config(&self.paths())
     }
 
     pub fn save_github_config(&self, cfg: &GitHubBackupConfig) -> Result<GitHubBackupConfig, AppError> {
-        github::save_github_config(&self.paths, cfg)
+        github::save_github_config(&self.paths(), cfg)
     }
 
     pub fn remove_github_config(&self) -> Result<(), AppError> {
-        github::remove_github_config(&self.paths)
+        github::remove_github_config(&self.paths())
     }
 
     pub fn get_github_status(&self) -> GitHubSyncStatus {
-        github::read_github_status(&self.paths)
+        github::read_github_status(&self.paths())
     }
 
     pub fn get_github_env(&self, cfg: Option<&GitHubBackupConfig>) -> GitHubEnvInfo {
-        github::check_github_env(&self.paths, cfg)
+        github::check_github_env(&self.paths(), cfg)
     }
 
     pub fn get_github_log(&self, limit: usize) -> Vec<String> {
-        github::read_github_log(&self.paths, limit)
+        github::read_github_log(&self.paths(), limit)
     }
 
     pub fn sync_github_now(
@@ -1475,7 +1530,7 @@ impl MemoryStore {
         reason: &str,
     ) -> Result<SyncReport, AppError> {
         github::sync_with_lock(
-            &self.paths,
+            &self.paths(),
             &SyncOptions {
                 push,
                 background: false,
@@ -1486,7 +1541,7 @@ impl MemoryStore {
     }
 
     pub fn restore_from_github(&self, opts: &RestoreOptions) -> Result<RestoreReport, AppError> {
-        github::restore_from_github(&self.paths, opts)
+        github::restore_from_github(&self.paths(), opts)
     }
 
     pub fn create_private_github_repo(
@@ -1498,7 +1553,7 @@ impl MemoryStore {
     }
 
     pub fn trigger_github_auto_backup(&self, trigger: &str, reason: &str) {
-        github::trigger_auto_backup(&self.paths, trigger, reason);
+        github::trigger_auto_backup(&self.paths(), trigger, reason);
     }
 
     pub fn list_github_repos(&self, limit: usize) -> Result<Vec<GitHubRepoItem>, AppError> {
@@ -1509,10 +1564,139 @@ impl MemoryStore {
         github::check_watcher_service_state()
     }
 
+    // ---- 保存先ディレクトリ変更・外部記憶ソース・一括取り込み ----
+
+    pub fn get_storage_info(&self) -> StorageInfo {
+        storage::get_storage_info(&self.paths())
+    }
+
+    pub fn inspect_target_data_dir(&self, target: &Path) -> Result<StorageTargetInspection, AppError> {
+        storage::inspect_target_data_dir(&self.paths(), target)
+    }
+
+    pub fn change_data_dir(
+        &self,
+        target: Option<&Path>,
+        mode: StorageMigrationMode,
+        overwrite_existing: bool,
+    ) -> Result<StorageChangeReport, AppError> {
+        let cur = self.paths();
+        let (new_paths, rep) = storage::change_data_dir(&cur, target, mode, overwrite_existing)?;
+        if !Paths::is_data_dir_overridden_by_env() {
+            self.set_paths(new_paths);
+        }
+        Ok(rep)
+    }
+
+    pub fn list_custom_sources(&self) -> Vec<CustomSourceStatus> {
+        let paths = self.paths();
+        let Ok(list) = storage::list_custom_sources(&paths) else {
+            return Vec::new();
+        };
+        list.into_iter()
+            .map(|cfg| {
+                let expanded = storage::expand_user_path(&cfg.path, &paths.home);
+                let exists = expanded.is_dir();
+                let (detected_summary, approx_items, effective_source) = if exists {
+                    match storage::detect_directory_format(&expanded) {
+                        Ok(det) => {
+                            let eff = match cfg.format {
+                                CustomSourceFormat::Auto => det.detected_format,
+                                other => other,
+                            };
+                            let eff_src = match eff {
+                                CustomSourceFormat::Claude => "claude",
+                                CustomSourceFormat::Codex => "codex",
+                                CustomSourceFormat::OpenCode => "opencode",
+                                CustomSourceFormat::Antigravity => "antigravity",
+                                CustomSourceFormat::AgentHome => "shared",
+                                CustomSourceFormat::Markdown | CustomSourceFormat::Auto => "external",
+                            };
+                            (det.summary, det.approx_items, eff_src.to_string())
+                        }
+                        Err(_) => ("読み取り不可".to_string(), 0, "external".to_string()),
+                    }
+                } else {
+                    ("ディレクトリが見つかりません".to_string(), 0, "external".to_string())
+                };
+                CustomSourceStatus {
+                    config: cfg,
+                    exists,
+                    detected_summary,
+                    approx_items,
+                    effective_source,
+                }
+            })
+            .collect()
+    }
+
+    pub fn inspect_custom_source_dir(&self, dir: &Path) -> Result<DetectedSourceInfo, AppError> {
+        let paths = self.paths();
+        let norm = storage::validate_custom_source_dir(&paths, dir)?;
+        storage::detect_directory_format(&norm)
+    }
+
+    pub fn add_custom_source(
+        &self,
+        path: &Path,
+        label: &str,
+        format: CustomSourceFormat,
+        project: &str,
+    ) -> Result<CustomSourceConfig, AppError> {
+        let paths = self.paths();
+        let added = storage::add_custom_source(&paths, path, label, format, project)?;
+        let _ = self.refresh_index(false);
+        Ok(added)
+    }
+
+    pub fn remove_custom_source(&self, id: &str) -> Result<CustomSourceConfig, AppError> {
+        let paths = self.paths();
+        let removed = storage::remove_custom_source(&paths, id)?;
+        let _ = self.refresh_index(false);
+        Ok(removed)
+    }
+
+    pub fn set_custom_source_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+    ) -> Result<CustomSourceConfig, AppError> {
+        let paths = self.paths();
+        let updated = storage::set_custom_source_enabled(&paths, id, enabled)?;
+        let _ = self.refresh_index(false);
+        Ok(updated)
+    }
+
+    pub fn scan_local_agent_memories(&self) -> Result<AgentImportScan, AppError> {
+        agent_import::scan_local_agent_memories(&self.paths())
+    }
+
+    pub fn scan_directory_agent_memories(
+        &self,
+        dir: &Path,
+        format: CustomSourceFormat,
+    ) -> Result<AgentImportScan, AppError> {
+        agent_import::scan_directory_agent_memories(&self.paths(), dir, format)
+    }
+
+    pub fn import_agent_memories(
+        &self,
+        scan: &AgentImportScan,
+        opts: &AgentImportOptions,
+    ) -> Result<AgentImportReport, AppError> {
+        let paths = self.paths();
+        let rep = agent_import::import_agent_memories(&paths, scan, opts)?;
+        if !opts.dry_run && (rep.added + rep.overwritten + rep.renamed > 0) {
+            github::trigger_auto_backup(&paths, "agent-import", "既存AI記憶の一括取り込み");
+        }
+        Ok(rep)
+    }
+
     fn allowed_md_roots(&self) -> Vec<PathBuf> {
-        let h = &self.paths.home;
+        let paths = self.paths();
+        let h = &paths.home;
         vec![
-            self.paths.notes(),
+            paths.notes(),
             h.join(".claude/projects"),
             h.join(".codex/memories_v2"),
             h.join(".codex/memories"),
@@ -1544,13 +1728,14 @@ impl MemoryStore {
         if !target.is_file() {
             return Ok(None);
         }
-        let backup_dir = self.paths.backups().join(category);
+        let paths = self.paths();
+        let backup_dir = paths.backups().join(category);
         ensure_private_dir(&backup_dir)?;
         let stamp = file_stamp_now();
         let fname = target.file_name().and_then(|s| s.to_str()).unwrap_or("note.md");
         let bpath = reserve_file(&backup_dir, |suf| format!("{fname}.{stamp}{suf}"))?;
         fs::copy(target, &bpath)?;
-        fs::set_permissions(&bpath, fs::Permissions::from_mode(0o600))?;
+        set_mode_if_supported(&bpath, 0o600)?;
         let meta_path = bpath.with_file_name(format!(
             "{}.meta.json",
             bpath.file_name().and_then(|s| s.to_str()).unwrap_or("")
@@ -1569,7 +1754,7 @@ impl MemoryStore {
     }
 
     pub fn list_claude_projects(&self) -> Vec<String> {
-        let root = self.paths.home.join(".claude/projects");
+        let root = self.paths().home.join(".claude/projects");
         let Ok(rd) = fs::read_dir(&root) else {
             return Vec::new();
         };
@@ -1583,7 +1768,7 @@ impl MemoryStore {
     }
 
     pub fn list_claude_files(&self, project_slug: &str, query_text: &str) -> Vec<ClaudeFileItem> {
-        let root = self.paths.home.join(".claude/projects");
+        let root = self.paths().home.join(".claude/projects");
         let Ok(rd) = fs::read_dir(&root) else {
             return Vec::new();
         };
@@ -1680,7 +1865,8 @@ impl MemoryStore {
                 "不正なプロジェクト名です: {project_slug}"
             )));
         }
-        let mem_dir = self.paths.home.join(".claude/projects").join(slug).join("memory");
+        let paths = self.paths();
+        let mem_dir = paths.home.join(".claude/projects").join(slug).join("memory");
         fs::create_dir_all(&mem_dir)?;
 
         let (target, text_to_write) = if filename == "MEMORY.md" {
@@ -1765,14 +1951,15 @@ impl MemoryStore {
             }
         }
         let _ = self.refresh_index(false);
-        github::trigger_auto_backup(&self.paths, "claude-edit", &format!("Claude 記憶の更新 ({slug})"));
+        github::trigger_auto_backup(&paths, "claude-edit", &format!("Claude 記憶の更新 ({slug})"));
         Ok(target)
     }
 
     pub fn list_codex_files(&self, category: &str, query_text: &str) -> Vec<CodexFileItem> {
+        let home = self.paths().home;
         let roots = [
-            ("memories_v2", self.paths.home.join(".codex/memories_v2")),
-            ("memories", self.paths.home.join(".codex/memories")),
+            ("memories_v2", home.join(".codex/memories_v2")),
+            ("memories", home.join(".codex/memories")),
         ];
         let q = query_text.trim().to_lowercase();
         let mut items = Vec::new();
@@ -1873,16 +2060,17 @@ impl MemoryStore {
 
     pub fn create_codex_note(&self, name: &str, body: &str) -> Result<PathBuf, AppError> {
         let stem = normalize_name(name)?;
-        let notes_dir = self.paths.home.join(".codex/memories_v2/extensions/ad_hoc/notes");
+        let notes_dir = self.paths().home.join(".codex/memories_v2/extensions/ad_hoc/notes");
         fs::create_dir_all(&notes_dir)?;
         let target = notes_dir.join(format!("{stem}.md"));
         self.save_markdown_file(&target, body)
     }
 
     pub fn list_antigravity_md_files(&self, query_text: &str) -> Vec<AgyMdItem> {
+        let home = self.paths().home;
         let roots = [
-            ("antigravity", self.paths.home.join(".gemini/antigravity")),
-            ("antigravity-cli", self.paths.home.join(".gemini/antigravity-cli")),
+            ("antigravity", home.join(".gemini/antigravity")),
+            ("antigravity-cli", home.join(".gemini/antigravity-cli")),
         ];
         let q = query_text.trim().to_lowercase();
         let mut items = Vec::new();
@@ -2045,11 +2233,12 @@ impl MemoryStore {
         } else {
             format!("{text}\n")
         };
+        let paths = self.paths();
         let _ = self.backup_file_before_edit("markdown", &resolved)?;
         atomic_write_text(&resolved, &content, 0o600)?;
         let _ = self.refresh_index(false);
         let fname = resolved.file_name().and_then(|s| s.to_str()).unwrap_or("note.md");
-        github::trigger_auto_backup(&self.paths, "markdown-edit", &format!("Markdown 記憶の更新 ({fname})"));
+        github::trigger_auto_backup(&paths, "markdown-edit", &format!("Markdown 記憶の更新 ({fname})"));
         Ok(resolved)
     }
 
@@ -2066,17 +2255,33 @@ impl MemoryStore {
                 file_path.display()
             )));
         }
+        let paths = self.paths();
         let _ = self.backup_file_before_edit("markdown", &resolved)?;
         fs::remove_file(&resolved)?;
         let _ = self.refresh_index(false);
         let fname = resolved.file_name().and_then(|s| s.to_str()).unwrap_or("note.md");
-        github::trigger_auto_backup(&self.paths, "markdown-delete", &format!("Markdown 記憶の削除 ({fname})"));
+        github::trigger_auto_backup(&paths, "markdown-delete", &format!("Markdown 記憶の削除 ({fname})"));
         Ok(())
     }
 
     pub fn get_full_session_transcript(&self, doc_id: &str) -> String {
-        if let Some(sid) = doc_id.strip_prefix("opencode:") {
-            let db = self.paths.home.join(".local/share/opencode/opencode.db");
+        let paths = self.paths();
+        if let Some(sid_raw) = doc_id.strip_prefix("opencode:") {
+            let (db, sid) = if sid_raw.starts_with("ext/") {
+                let p = self
+                    .get_doc(doc_id)
+                    .ok()
+                    .flatten()
+                    .map(|d| PathBuf::from(d.path))
+                    .unwrap_or_default();
+                let actual = sid_raw.rsplit('/').next().unwrap_or(sid_raw).to_string();
+                (p, actual)
+            } else {
+                (
+                    paths.home.join(".local/share/opencode/opencode.db"),
+                    sid_raw.to_string(),
+                )
+            };
             if !db.is_file() {
                 return "OpenCode DB が見つかりません。".into();
             }
@@ -2091,7 +2296,7 @@ impl MemoryStore {
                 Err(e) => return format!("DB 読み取りエラー: {e}"),
             };
             let rows: Vec<(i64, String, String)> = stmt
-                .query_map([sid], |r| {
+                .query_map([&sid], |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, Option<String>>(1)?.unwrap_or_default(),
@@ -2157,12 +2362,31 @@ impl MemoryStore {
             return blocks.join("\n\n");
         }
 
-        if let Some(cid) = doc_id
-            .strip_prefix("antigravity:")
-            .filter(|rest| !rest.starts_with("artifact/") && !rest.starts_with("knowledge/"))
-        {
-            let roots = antigravity_roots(&self.paths);
-            let (_, tp_opt, _) = choose_antigravity_brain(&roots, cid, &roots[0]);
+        if let Some(rest) = doc_id.strip_prefix("antigravity:").filter(|rest| {
+            !rest.starts_with("artifact/")
+                && !rest.starts_with("knowledge/")
+                && !rest.contains("/artifact/")
+                && !rest.contains("/knowledge/")
+        }) {
+            let (cid, tp_opt) = if rest.starts_with("ext/") {
+                let actual_cid = rest.rsplit('/').next().unwrap_or(rest);
+                let tp = self
+                    .get_doc(doc_id)
+                    .ok()
+                    .flatten()
+                    .map(|d| PathBuf::from(d.path).join(".system_generated/logs"))
+                    .and_then(|logs| {
+                        ["transcript_full.jsonl", "transcript.jsonl"]
+                            .into_iter()
+                            .map(|n| logs.join(n))
+                            .find(|p| p.is_file())
+                    });
+                (actual_cid, tp)
+            } else {
+                let roots = antigravity_roots(&paths);
+                let (_, tp_opt, _) = choose_antigravity_brain(&roots, rest, &roots[0]);
+                (rest, tp_opt)
+            };
             let Some(tp) = tp_opt.filter(|p| p.is_file()) else {
                 return "Antigravity の transcript.jsonl が見つかりません。".into();
             };
@@ -2371,9 +2595,9 @@ mod tests {
     #[test]
     fn recall_log_parsing_with_colons_in_doc_id() {
         let (_tmp, store) = make_store();
-        fs::create_dir_all(store.paths.state()).unwrap();
+        fs::create_dir_all(store.paths().state()).unwrap();
         fs::write(
-            store.paths.state().join("recall.log"),
+            store.paths().state().join("recall.log"),
             "2026-11-08T03:20:28Z\tcodex\t\n\
              2026-11-08T03:56:22Z\tclaude\tclaude:-etc-nixos/dock-invisible:0.77 shared:my-note:0.95\n",
         )
@@ -2428,7 +2652,7 @@ mod tests {
         assert!(codex_note.is_file());
         assert_eq!(store.list_codex_files("", "").len(), 1);
 
-        let oc_dir = store.paths.home.join(".local/share/opencode");
+        let oc_dir = store.paths().home.join(".local/share/opencode");
         fs::create_dir_all(&oc_dir).unwrap();
         let oc_db = Connection::open(oc_dir.join("opencode.db")).unwrap();
         oc_db
@@ -2454,7 +2678,7 @@ mod tests {
             .unwrap();
         drop(oc_db);
 
-        let agy_root = store.paths.home.join(".gemini/antigravity");
+        let agy_root = store.paths().home.join(".gemini/antigravity");
         let agy_logs = agy_root.join("brain/conv-123/.system_generated/logs");
         fs::create_dir_all(&agy_logs).unwrap();
         fs::write(agy_root.join("brain/conv-123/plan.md"), "# 実装計画\n\nステップ 1").unwrap();
@@ -2637,7 +2861,59 @@ mod tests {
         let rep = dst.restore_from_github(&RestoreOptions::default()).unwrap();
         assert_eq!(rep.shared_notes.added, 1);
         assert_eq!(rep.claude.added, 1);
-        assert!(dst.paths.notes().join("gui-gh-note.md").is_file());
-        assert!(dst.paths.home.join(".claude/projects/-etc-nixos/memory/gui-claude.md").is_file());
+        assert!(dst.paths().notes().join("gui-gh-note.md").is_file());
+        assert!(dst.paths().home.join(".claude/projects/-etc-nixos/memory/gui-claude.md").is_file());
+    }
+
+    #[test]
+    fn store_storage_dir_change_custom_source_and_agent_import() {
+        let (tmp, store) = make_store();
+        store
+            .save_shared_note(
+                "store-move",
+                "ストア保存先変更",
+                "移行確認用本文",
+                "project",
+                "/etc/nixos",
+                "user",
+                &[],
+                None,
+            )
+            .unwrap();
+
+        let target = tmp.path().join("custom-store-dir");
+        let rep = store
+            .change_data_dir(Some(&target), StorageMigrationMode::Move, false)
+            .unwrap();
+        assert_eq!(rep.migrated_files, 1);
+        assert_eq!(store.paths().data, target.canonicalize().unwrap());
+        assert!(store.paths().notes().join("store-move.md").is_file());
+
+        // 外部記憶フォルダを追加登録して横断検索できること
+        let ext_dir = tmp.path().join("ext-obsidian");
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::write(ext_dir.join("note.md"), "# 外部設計メモ\n\nGPU パススルー手順\n").unwrap();
+        let added = store
+            .add_custom_source(&ext_dir, "Obsidian メモ", CustomSourceFormat::Auto, "")
+            .unwrap();
+        let list = store.list_custom_sources();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].config.id, added.id);
+
+        let hits = store
+            .search_docs("パススルー", Some("external"), None, 20, false)
+            .unwrap();
+        assert!(!hits.is_empty());
+
+        // 外部フォルダから共有ノートへ取り込み
+        let scan = store
+            .scan_directory_agent_memories(&ext_dir, CustomSourceFormat::Auto)
+            .unwrap();
+        assert_eq!(scan.candidates.len(), 1);
+        let imp = store
+            .import_agent_memories(&scan, &AgentImportOptions::default())
+            .unwrap();
+        assert_eq!(imp.added, 1);
+        assert!(store.paths().notes().join("ext-note.md").is_file());
     }
 }

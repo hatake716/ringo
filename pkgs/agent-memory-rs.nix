@@ -110,6 +110,42 @@ pkgs.stdenvNoCC.mkDerivation {
     test -f "$TMPDIR/restore-home/.gemini/antigravity/brain/conv-smoke/plan.md"
     "$out/bin/agent-memory" github status --json | grep -q '"enabled": true'
 
+    # --- storage / source / import-agents E2E smoke tests ---
+    "$out/bin/agent-memory" storage show --json | grep -q '"is_custom": false'
+    "$out/bin/agent-memory" storage set-dir "$TMPDIR/custom-mem-data" --mode move
+    test -f "$TMPDIR/custom-mem-data/notes/nix-build-smoke.md"
+    test -f "$HOME/.config/agent-memory/github-watcher.enabled"
+    "$out/bin/agent-memory" storage show --json | grep -q '"is_custom": true'
+    "$out/bin/agent-memory" search "Verification" --json | grep -q 'shared:nix-build-smoke'
+    "$out/bin/agent-memory" storage reset-dir --mode move
+    "$out/bin/agent-memory" storage show --json | grep -q '"is_custom": false'
+    "$out/bin/agent-memory" search "Verification" --json | grep -q 'shared:nix-build-smoke'
+
+    mkdir -p "$TMPDIR/ext-md"
+    printf '# External Architecture Note\n\nRingo custom external memory smoke doc.\n' > "$TMPDIR/ext-md/ext-arch.md"
+    EXT_ADD_JSON=$("$out/bin/agent-memory" source add "$TMPDIR/ext-md" --label "External Docs" --json)
+    EXT_SRC_ID=$(printf '%s\n' "$EXT_ADD_JSON" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    test -n "$EXT_SRC_ID"
+    "$out/bin/agent-memory" source list --json | grep -q 'External Docs'
+    "$out/bin/agent-memory" search "Ringo custom external memory smoke" --source external --json | grep -q 'external:'
+    "$out/bin/agent-memory" source disable "$EXT_SRC_ID"
+    "$out/bin/agent-memory" source enable "$EXT_SRC_ID"
+    "$out/bin/agent-memory" source remove "$EXT_SRC_ID"
+    rm -rf "$TMPDIR/ext-md"
+
+    mkdir -p "$HOME/.claude/projects/smoke-proj/memory"
+    printf -- '---\nname: Claude Smoke Memory\ndescription: Smoke test memory from Claude\ntype: project\n---\n\nClaude project smoke fact for import-agents.\n' \
+      > "$HOME/.claude/projects/smoke-proj/memory/claude-smoke.md"
+    IMPORT_DRY=$("$out/bin/agent-memory" import-agents --dry-run --source claude --json)
+    printf '%s' "$IMPORT_DRY" | grep -q '"dry_run": true'
+    printf '%s' "$IMPORT_DRY" | grep -q '"added": 2'
+    "$out/bin/agent-memory" import-agents --source claude --json | grep -q '"added": 2'
+    "$out/bin/agent-memory" search "Claude project smoke fact" --json | grep -q 'shared:'
+    IMPORT_AGAIN=$("$out/bin/agent-memory" import-agents --source claude --json)
+    printf '%s' "$IMPORT_AGAIN" | grep -q '"added": 0'
+    printf '%s' "$IMPORT_AGAIN" | grep -q '"unchanged": 2'
+    rm -rf "$HOME/.claude/projects/smoke-proj"
+
     "$out/bin/agent-memory" forget nix-build-smoke --reason "smoke cleanup" --agent build-check
     "$out/bin/agent-memory" forget nix-build-auto --reason "smoke cleanup" --agent build-check
     printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \

@@ -170,7 +170,7 @@ fn doc_ref_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"\b((?:shared|claude|codex|opencode|antigravity):[A-Za-z0-9_./\-\p{Han}\p{Hiragana}\p{Katakana}]+)",
+            r"\b((?:shared|claude|codex|opencode|antigravity|external):[A-Za-z0-9_./\-\p{Han}\p{Hiragana}\p{Katakana}]+)",
         )
         .unwrap()
     })

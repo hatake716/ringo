@@ -16,6 +16,7 @@ pub mod gtk_palette;
 pub mod ini;
 pub mod matugen;
 pub mod normalize_icons;
+pub mod opencode_theme;
 pub mod pulsar_build;
 pub mod symbolic_logo;
 pub mod symbolize;
@@ -209,6 +210,7 @@ pub struct ApplyResult {
     pub kinds: BTreeSet<&'static str>,
     pub host_fcitx_changed: bool,
     pub host_ghostty_changed: bool,
+    pub host_opencode_changed: bool,
 }
 
 pub fn edit_file<F>(path: &Path, kind: &'static str, result: &mut ApplyResult, edit: F) -> bool

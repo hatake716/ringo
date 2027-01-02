@@ -377,6 +377,7 @@ pub(crate) struct GitHubPageWidgets {
     pub log_btn: gtk::Button,
     pub log_sub_label: gtk::Label,
     pub unlink_btn: gtk::Button,
+    pub paths_caption_label: gtk::Label,
 
     // 状態保持
     pub debounce_secs: Cell<u64>,
@@ -983,17 +984,19 @@ pub(crate) fn build_github_page(store: &MemoryStore) -> (gtk::Widget, GitHubPage
     mgmt_grp.append(&row_unlink);
 
     sec4.append(&mgmt_grp);
-    sec4.append(&make_label(
+    let initial_paths = store.paths();
+    let paths_caption_label = make_label(
         &format!(
             "設定ファイル: {}  ·  ミラー作業領域: {}",
-            store.paths.github_config().display(),
-            store.paths.github_mirror_dir().display(),
+            initial_paths.github_config().display(),
+            initial_paths.github_mirror_dir().display(),
         ),
         "mm-settings-caption mm-mono",
         true,
         true,
         false,
-    ));
+    );
+    sec4.append(&paths_caption_label);
     page.append(&sec4);
 
     (
@@ -1052,6 +1055,7 @@ pub(crate) fn build_github_page(store: &MemoryStore) -> (gtk::Widget, GitHubPage
             log_btn,
             log_sub_label,
             unlink_btn,
+            paths_caption_label,
             debounce_secs: Cell::new(3),
             busy: Cell::new(false),
             env_loaded: Cell::new(false),

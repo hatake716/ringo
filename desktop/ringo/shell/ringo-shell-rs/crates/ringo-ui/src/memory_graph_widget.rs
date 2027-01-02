@@ -345,6 +345,7 @@ pub fn source_short_label(src: &str) -> &'static str {
         "codex" => "Codex",
         "opencode" => "OpenCode",
         "antigravity" => "Agy",
+        "external" => "外部",
         _ => "その他",
     }
 }
@@ -996,35 +997,140 @@ pub fn parse_recall_log_chunk(chunk: &str) -> Vec<RecallLogEvent> {
 
 // ---- Path resolution, Inotify, and Lightweight Fingerprinting ----
 
-#[derive(Debug, Clone)]
+const MAX_CUSTOM_WATCH_DIRS: usize = 24;
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct StorageConfigSnapshot {
+    data_dir: Option<String>,
+    custom_sources: Vec<StorageCustomSourceSnapshot>,
+}
+
+#[derive(Deserialize)]
+struct StorageCustomSourceSnapshot {
+    path: String,
+    #[serde(default = "default_true_flag")]
+    enabled: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+fn expand_tilde_path(raw: &str, home_dir: &Path) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "~" {
+        return Some(home_dir.to_path_buf());
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return Some(home_dir.join(rest));
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct MemoryPaths {
     home: PathBuf,
     data: PathBuf,
     cache: PathBuf,
+    config_dir: PathBuf,
+    custom_dirs: Vec<PathBuf>,
 }
 
 impl MemoryPaths {
     fn resolve() -> Self {
-        let env_home = std::env::var("HOME")
+        let env_home = PathBuf::from(
+            std::env::var("HOME")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "/tmp".to_string()),
+        );
+        let env_sources = std::env::var("AGENT_MEMORY_SOURCES_HOME")
             .ok()
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "/tmp".to_string());
-        let home = std::env::var("AGENT_MEMORY_SOURCES_HOME")
+            .map(PathBuf::from);
+        let env_data = std::env::var("AGENT_MEMORY_HOME")
             .ok()
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(&env_home));
-        let data = std::env::var("AGENT_MEMORY_HOME")
+            .map(PathBuf::from);
+        let env_cache = std::env::var("AGENT_MEMORY_CACHE")
             .ok()
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(&env_home).join(".local/share/agent-memory"));
-        let cache = std::env::var("AGENT_MEMORY_CACHE")
+            .map(PathBuf::from);
+        let env_storage_cfg = std::env::var("AGENT_MEMORY_STORAGE_CONFIG")
             .ok()
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(&env_home).join(".cache/agent-memory"));
-        Self { home, data, cache }
+            .map(PathBuf::from);
+        Self::resolve_from(
+            &env_home,
+            env_sources.as_deref(),
+            env_data.as_deref(),
+            env_cache.as_deref(),
+            env_storage_cfg.as_deref(),
+        )
+    }
+
+    fn resolve_from(
+        env_home: &Path,
+        env_sources: Option<&Path>,
+        env_data: Option<&Path>,
+        env_cache: Option<&Path>,
+        env_storage_cfg: Option<&Path>,
+    ) -> Self {
+        let home = env_sources
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| env_home.to_path_buf());
+        let cache = env_cache
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| env_home.join(".cache/agent-memory"));
+        let storage_cfg_path = env_storage_cfg
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| env_home.join(".config/agent-memory/storage.json"));
+        let config_dir = storage_cfg_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| env_home.join(".config/agent-memory"));
+
+        let parsed_cfg: StorageConfigSnapshot = fs::read_to_string(&storage_cfg_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
+        let configured_data = parsed_cfg
+            .data_dir
+            .as_deref()
+            .and_then(|raw| expand_tilde_path(raw, env_home));
+        let data = env_data
+            .map(Path::to_path_buf)
+            .or(configured_data)
+            .unwrap_or_else(|| env_home.join(".local/share/agent-memory"));
+
+        let mut custom_dirs = Vec::new();
+        let mut seen = HashSet::new();
+        for src in parsed_cfg.custom_sources {
+            if !src.enabled {
+                continue;
+            }
+            if let Some(p) = expand_tilde_path(&src.path, env_home) {
+                if seen.insert(p.clone()) {
+                    custom_dirs.push(p);
+                    if custom_dirs.len() >= MAX_CUSTOM_WATCH_DIRS {
+                        break;
+                    }
+                }
+            }
+        }
+
+        Self {
+            home,
+            data,
+            cache,
+            config_dir,
+            custom_dirs,
+        }
     }
 
     fn notes_dir(&self) -> PathBuf {
@@ -1040,7 +1146,8 @@ impl MemoryPaths {
     }
 
     fn watch_roots(&self) -> Vec<PathBuf> {
-        vec![
+        let mut roots = vec![
+            self.config_dir.clone(),
             self.data.clone(),
             self.notes_dir(),
             self.cache.clone(),
@@ -1054,7 +1161,9 @@ impl MemoryPaths {
             self.home.join(".gemini/antigravity/brain"),
             self.home.join(".gemini/antigravity/knowledge"),
             self.home.join(".gemini/antigravity-cli"),
-        ]
+        ];
+        roots.extend(self.custom_dirs.iter().cloned());
+        roots
     }
 }
 
@@ -1071,6 +1180,7 @@ struct InotifyWatcher {
     wd_to_path: HashMap<i32, PathBuf>,
     state_dir: PathBuf,
     cache_dir: PathBuf,
+    config_dir: PathBuf,
 }
 
 impl InotifyWatcher {
@@ -1085,6 +1195,7 @@ impl InotifyWatcher {
             wd_to_path: HashMap::new(),
             state_dir: paths.state_dir(),
             cache_dir: paths.cache.clone(),
+            config_dir: paths.config_dir.clone(),
         };
         w.sync_watches(paths);
         Some(w)
@@ -1192,6 +1303,13 @@ impl InotifyWatcher {
                 }
 
                 let dir = self.wd_to_path.get(&ev.wd);
+                if dir.is_some_and(|d| d == &self.config_dir) {
+                    if name == "storage.json" {
+                        batch.any_memory_change = true;
+                        batch.need_resync_watches = true;
+                    }
+                    continue;
+                }
                 if dir.is_some_and(|d| d == &self.state_dir) {
                     if name == "recall.log" {
                         batch.any_recall = true;
@@ -1541,7 +1659,7 @@ fn read_recall_tail(path: &Path, offset: &mut u64) -> Vec<RecallLogEvent> {
 
 fn worker_loop() {
     let h = hub();
-    let paths = MemoryPaths::resolve();
+    let mut paths = MemoryPaths::resolve();
     let mut watcher = InotifyWatcher::new(&paths);
     let mut recall_offset: u64 = fs::metadata(paths.recall_log())
         .map(|m| m.len())
@@ -1560,6 +1678,7 @@ fn worker_loop() {
                 pending_since = None;
                 st = h.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
                 // Re-sync tail offset & fingerprint on wake-up so stale idle edits don't pulse.
+                paths = MemoryPaths::resolve();
                 recall_offset = fs::metadata(paths.recall_log())
                     .map(|m| m.len())
                     .unwrap_or(0);
@@ -1577,6 +1696,10 @@ fn worker_loop() {
         };
 
         if force_now {
+            paths = MemoryPaths::resolve();
+            if let Some(ref mut w) = watcher {
+                w.sync_watches(&paths);
+            }
             next_retry_at = None;
             backoff_idx = 0;
             pending_since = None;
@@ -1588,6 +1711,7 @@ fn worker_loop() {
                 let wait_ms = if pending_since.is_some() { 150 } else { 350 };
                 let b = w.poll_events(wait_ms);
                 if b.need_resync_watches {
+                    paths = MemoryPaths::resolve();
                     w.sync_watches(&paths);
                 }
                 b
@@ -1668,6 +1792,7 @@ fn worker_loop() {
             pending_since.get_or_insert_with(Instant::now);
         } else if !skip_fallback_fp && last_fp_poll.elapsed() >= fallback_interval {
             last_fp_poll = Instant::now();
+            paths = MemoryPaths::resolve();
             if let Some(ref mut w) = watcher {
                 w.sync_watches(&paths);
             }
@@ -1795,6 +1920,8 @@ fn source_rgb(src: &str, dark: bool) -> (f64, f64, f64) {
         ("opencode", true) => (191.0 / 255.0, 90.0 / 255.0, 242.0 / 255.0),
         ("antigravity", false) => (50.0 / 255.0, 173.0 / 255.0, 230.0 / 255.0),
         ("antigravity", true) => (100.0 / 255.0, 210.0 / 255.0, 1.0),
+        ("external", false) => (48.0 / 255.0, 176.0 / 255.0, 199.0 / 255.0),
+        ("external", true) => (64.0 / 255.0, 200.0 / 255.0, 224.0 / 255.0),
         ("project", false) => (1.0, 59.0 / 255.0, 48.0 / 255.0),
         ("project", true) => (1.0, 69.0 / 255.0, 58.0 / 255.0),
         _ => (142.0 / 255.0, 142.0 / 255.0, 147.0 / 255.0),
@@ -4917,5 +5044,56 @@ mod tests {
             base,
             GraphCacheKey::from_state(360, 240, 1, &snap, &cfg, &cam, None, None, rstyle, pal)
         );
+    }
+
+    #[test]
+    fn memory_paths_resolve_from_reads_storage_json_and_limits_custom_sources() {
+        let unique = format!(
+            "ringo-mem-paths-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        let env_home = root.join("home");
+        let cfg_dir = env_home.join(".config/agent-memory");
+        fs::create_dir_all(&cfg_dir).unwrap();
+
+        let mut sources_json = Vec::new();
+        for idx in 0..28 {
+            sources_json.push(format!(
+                r#"{{"id":"ext-{idx}","path":"~/ext/dir-{idx}","enabled":true}}"#
+            ));
+        }
+        sources_json.push(r#"{"id":"ext-disabled","path":"~/ext/disabled","enabled":false}"#.to_string());
+        sources_json.push(r#"{"id":"ext-dup","path":"~/ext/dir-0","enabled":true}"#.to_string());
+
+        let cfg_body = format!(
+            r#"{{"data_dir":"~/Drive/agent-memory","custom_sources":[{}]}}"#,
+            sources_json.join(",")
+        );
+        let cfg_file = cfg_dir.join("storage.json");
+        fs::write(&cfg_file, cfg_body).unwrap();
+
+        let resolved = MemoryPaths::resolve_from(&env_home, None, None, None, None);
+        assert_eq!(resolved.data, env_home.join("Drive/agent-memory"));
+        assert_eq!(resolved.config_dir, cfg_dir);
+        assert_eq!(resolved.custom_dirs.len(), MAX_CUSTOM_WATCH_DIRS);
+        assert!(resolved.custom_dirs.contains(&env_home.join("ext/dir-0")));
+        assert!(!resolved.custom_dirs.contains(&env_home.join("ext/disabled")));
+
+        let roots = resolved.watch_roots();
+        assert!(roots.contains(&cfg_dir));
+        assert!(roots.contains(&env_home.join("ext/dir-0")));
+
+        let env_override = env_home.join("override-data");
+        let overridden =
+            MemoryPaths::resolve_from(&env_home, None, Some(&env_override), None, None);
+        assert_eq!(overridden.data, env_override);
+        assert_eq!(source_short_label("external"), "外部");
+        assert_ne!(source_rgb("external", false), source_rgb("unknown", false));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
